@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod tunnel;
+mod wake;
 
 use app::SshDashApp;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
@@ -20,7 +22,8 @@ fn main() {
     let open_rename = args.iter().any(|arg| arg == "--rename");
     let open_session = args.iter().any(|arg| arg == "--session");
     let open_discovery = args.iter().any(|arg| arg == "--discover");
-    let saved_size = ssh_dash_core::load_state().window_size;
+    let (state_store, state) = ssh_dash_core::StateStore::open();
+    let saved_size = state.window_size;
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
@@ -41,7 +44,7 @@ fn main() {
         gpui_kit::open_window(options, cx, move |window, cx| {
             Theme::change(ThemeMode::Dark, Some(window), cx);
             cx.new(move |cx| {
-                let mut app = SshDashApp::new(window, cx);
+                let mut app = SshDashApp::new(window, cx, state_store, state);
                 if !startup_tab.is_empty() {
                     app.open_tab_at_startup(&startup_tab, cx);
                 }

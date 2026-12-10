@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +19,31 @@ pub struct TunnelDef {
     pub remote_port: u16,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeDestination {
+    #[default]
+    Overview,
+    Files,
+    Terminal,
+    Metrics,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Favorite {
+    Folder { path: String },
+    Command { name: String, command: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPreferences {
+    #[serde(default)]
+    pub wake_destination: WakeDestination,
+    #[serde(default)]
+    pub favorites: Vec<Favorite>,
+}
+
 /// Stato locale persistente dell'app: alias personalizzati, MAC noti,
 /// dimensione finestra. Salvato in ~/.ssh-dash/state.json, mai nel config SSH.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -27,6 +54,8 @@ pub struct PersistedState {
     pub macs: BTreeMap<String, String>,
     #[serde(default)]
     pub tunnels: Vec<TunnelDef>,
+    #[serde(default)]
+    pub host_preferences: BTreeMap<String, HostPreferences>,
     #[serde(default)]
     pub refresh_secs: Option<u64>,
     #[serde(default)]
@@ -40,6 +69,28 @@ pub struct PersistedState {
 }
 
 impl PersistedState {
+    pub fn host_preferences(&self, alias: &str, alternates: &[String]) -> Option<&HostPreferences> {
+        self.host_preferences.get(alias).or_else(|| {
+            alternates
+                .iter()
+                .find_map(|name| self.host_preferences.get(name))
+        })
+    }
+
+    pub fn edit_host_preferences(
+        &mut self,
+        alias: &str,
+        alternates: &[String],
+    ) -> &mut HostPreferences {
+        let fallback = alternates
+            .iter()
+            .find_map(|name| self.host_preferences.get(name))
+            .cloned();
+        self.host_preferences
+            .entry(alias.to_string())
+            .or_insert_with(|| fallback.unwrap_or_default())
+    }
+
     pub fn custom_alias(&self, original: &str) -> Option<&str> {
         self.aliases
             .get(original)
@@ -128,30 +179,196 @@ pub fn state_path() -> Option<PathBuf> {
     home_dir().map(|home| home.join(".ssh-dash").join("state.json"))
 }
 
-pub fn load_state() -> PersistedState {
-    let Some(path) = state_path() else {
-        return PersistedState::default();
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => PersistedState::default(),
+/// Gestisce una copia di recupero e rileva modifiche di altre istanze prima di scrivere.
+pub struct StateStore {
+    path: Option<PathBuf>,
+    snapshot: Option<Vec<u8>>,
+    notice: Option<String>,
+}
+
+impl StateStore {
+    pub fn open() -> (Self, PersistedState) {
+        Self::open_path(state_path())
+    }
+
+    fn open_path(path: Option<PathBuf>) -> (Self, PersistedState) {
+        let mut store = Self {
+            path,
+            snapshot: None,
+            notice: None,
+        };
+        let Some(path) = store.path.as_ref() else {
+            store.notice =
+                Some("Cartella utente non disponibile per salvare le impostazioni".into());
+            return (store, PersistedState::default());
+        };
+        match read_if_present(path) {
+            Ok(raw) => store.snapshot = raw,
+            Err(error) => {
+                store.notice = Some(format!("Impostazioni non leggibili: {error}"));
+                return (store, PersistedState::default());
+            }
+        }
+        if let Some(state) = store.snapshot.as_deref().and_then(decode) {
+            return (store, state);
+        }
+        let backup_path = path.with_extension("json.bak");
+        if let Ok(Some(raw)) = read_if_present(&backup_path) {
+            if let Some(state) = decode(&raw) {
+                store.notice = Some("Impostazioni recuperate dalla copia di backup".into());
+                return (store, state);
+            }
+        }
+        if store.snapshot.is_some() {
+            store.notice =
+                Some("Impostazioni illeggibili. La copia originale verrà conservata".into());
+        }
+        (store, PersistedState::default())
+    }
+
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    pub fn save(&mut self, state: &PersistedState) -> io::Result<()> {
+        let path = self
+            .path
+            .as_deref()
+            .ok_or_else(|| io::Error::other("cartella utente non disponibile"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("cartella impostazioni non disponibile"))?;
+        let data = serde_json::to_vec_pretty(state)?;
+        fs::create_dir_all(parent)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("json.lock"))?;
+        lock.try_lock()
+            .map_err(|error| io::Error::other(format!("impostazioni in uso: {error}")))?;
+        let current = read_if_present(path)?;
+        if current.as_deref() == Some(data.as_slice()) {
+            self.snapshot = current;
+            return Ok(());
+        }
+        if current != self.snapshot {
+            return Err(io::Error::other(
+                "impostazioni modificate da un’altra istanza. Riavvia SSH Dash",
+            ));
+        }
+
+        let backup = path.with_extension("json.bak");
+        match current.as_deref() {
+            Some(bytes) if decode(bytes).is_some() => write_atomically(&backup, bytes)?,
+            Some(bytes) => write_atomically(&path.with_extension("json.corrupt"), bytes)?,
+            None if !backup.exists() => write_atomically(&backup, &data)?,
+            None => {}
+        }
+        write_atomically(path, &data)?;
+        self.snapshot = Some(data);
+        Ok(())
     }
 }
 
-pub fn save_state(state: &PersistedState) -> std::io::Result<()> {
-    let Some(path) = state_path() else {
-        return Ok(());
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn decode(data: &[u8]) -> Option<PersistedState> {
+    serde_json::from_slice(data).ok()
+}
+
+fn read_if_present(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    let text = serde_json::to_string_pretty(state).unwrap_or_default();
-    std::fs::write(path, text)
+}
+
+fn write_atomically(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("cartella impostazioni non disponibile"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(data)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovers_backup_and_preserves_a_corrupt_primary() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("state.json");
+        let (mut store, mut state) = StateStore::open_path(Some(path.clone()));
+        state.set_alias("example", Some("Nome salvato"));
+        store.save(&state).unwrap();
+        state.set_alias("example", Some("Nuovo nome"));
+        store.save(&state).unwrap();
+
+        fs::write(&path, b"incomplete JSON").unwrap();
+        let (mut recovered, state) = StateStore::open_path(Some(path.clone()));
+        assert!(recovered.notice().unwrap().contains("backup"));
+        assert_eq!(state.custom_alias("example"), Some("Nome salvato"));
+        recovered.save(&state).unwrap();
+        assert_eq!(
+            fs::read(path.with_extension("json.corrupt")).unwrap(),
+            b"incomplete JSON"
+        );
+        assert_eq!(
+            StateStore::open_path(Some(path)).1.custom_alias("example"),
+            Some("Nome salvato")
+        );
+    }
+
+    #[test]
+    fn detects_concurrent_snapshots_and_reads_legacy_json() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("state.json");
+        fs::write(&path, br#"{"aliases":{"example":"Originale"}}"#).unwrap();
+        let (mut first, mut a) = StateStore::open_path(Some(path.clone()));
+        let (mut stale, mut b) = StateStore::open_path(Some(path.clone()));
+        assert_eq!(a.custom_alias("example"), Some("Originale"));
+        a.set_alias("example", Some("Prima modifica"));
+        first.save(&a).unwrap();
+        b.set_alias("example", Some("Modifica obsoleta"));
+        assert!(stale.save(&b).is_err());
+        assert_eq!(
+            StateStore::open_path(Some(path)).1.custom_alias("example"),
+            Some("Prima modifica")
+        );
+    }
+
+    #[test]
+    fn host_preferences_are_scoped_and_follow_alternate_aliases() {
+        let mut state = PersistedState::default();
+        let office = state.edit_host_preferences("office-old", &[]);
+        office.wake_destination = WakeDestination::Files;
+        office.favorites.push(Favorite::Folder {
+            path: "/docs".into(),
+        });
+        let name_history = ["office-old".into()];
+        let office = state.edit_host_preferences("office-new", &name_history);
+        assert_eq!(office.wake_destination, WakeDestination::Files);
+        office.favorites.push(Favorite::Command {
+            name: "Uptime".into(),
+            command: "uptime".into(),
+        });
+        assert!(state.host_preferences("other", &[]).is_none());
+        let serialized = serde_json::to_vec(&state).unwrap();
+        let state = decode(&serialized).unwrap();
+        assert_eq!(
+            state
+                .host_preferences("office-new", &name_history)
+                .unwrap()
+                .favorites
+                .len(),
+            2
+        );
+    }
 
     #[test]
     fn reuses_names_and_macs_saved_under_old_aliases() {

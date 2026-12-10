@@ -19,7 +19,7 @@ Dashboard desktop nativa (Rust + GPUI Fast) per gli host SSH definiti in ~/.ssh/
 - Elenca gli alias espliciti in ~/.ssh/config e risolve i profili con OpenSSH. Gli alias equivalenti condividono una riga e sono visibili in Panoramica. Porte, utenti, chiavi o proxy diversi generano profili distinti.
 - Controlla ogni profilo con OpenSSH in modalità batch. Per le connessioni dirette verifica anche la porta TCP e usa il ping quando SSH non risponde. All'avvio seleziona automaticamente il primo profilo online.
 - Lista host con stato colorato, latenza (con sparkline min/media/max sugli ultimi 60 campioni), MAC noto e dettaglio dell'ultimo errore. Refresh automatico ogni 20 secondi e manuale.
-- Wake-on-LAN: magic packet usando il MAC salvato in locale o letto dalla tabella ARP.
+- Accendi e collegati usa Wake-on-LAN e attende fino a 90 secondi che SSH risponda. La scheda da aprire è configurabile per ogni PC in Preferiti.
 - Notifiche Windows quando un host va giu o torna online, e quando disco (>=90%) o memoria (>=95%) superano la soglia (solo al primo attraversamento).
 
 ## Alias personalizzati
@@ -28,13 +28,19 @@ Con Rinomina puoi dare a ogni PC un nome tuo: viene mostrato ovunque, sempre aff
 
 ## Browser file SFTP
 
-Tab Browser file (Ctrl+B), tramite il client sftp di OpenSSH in modalita batch: navigazione cartelle, Anteprima testuale (max 64 KB), Scarica con dialog nativo, Carica file, Elimina con conferma (solo cartelle vuote per le directory).
+Tab Browser file (Ctrl+B), tramite il client sftp di OpenSSH in modalita batch: navigazione cartelle, Anteprima testuale dei primi 64 KB, Scarica con dialog nativo, Carica file ed Elimina con conferma. Un download interrotto lascia intatto l’eventuale file di destinazione.
+
+## Preferiti per PC
+
+Dal Browser file, **Salva cartella** aggiunge il percorso corrente alla scheda Preferiti del PC. Nella stessa scheda puoi salvare un comando con un nome, caricarlo nel terminale con **Prepara** e scegliere quale scheda aprire dopo il risveglio. Il comando parte quando lo esegui nel terminale.
 
 ## Scopri host
 
 Scopri host in Panoramica mostra gli indirizzi e le porte di known_hosts da importare. Scansiona rete locale cerca servizi con un banner SSH sulla porta 22 della sottorete /24. Aggiungi verifica il profilo e salva un alias basato su indirizzo e porta, con utente remoto opzionale. L'app crea un backup del config esistente nella stessa cartella e ricarica la lista.
 
 ## Impostazioni
+
+Lo stato locale viene salvato con sostituzione atomica. Se il file è illeggibile, l’app prova la copia di backup e mostra il risultato del recupero.
 
 Card in fondo alla Panoramica, persistite in state.json: toggle notifiche toast, intervallo di scansione (10/20/60 s) e soglie di avviso disco/memoria (passi da 5%). Le notifiche di cambio stato host hanno un cooldown di 120 secondi per evitare raffiche in caso di flapping.
 
@@ -51,7 +57,7 @@ Tab Metriche: hostname remoto, sistema operativo, uptime umanizzato, carico CPU 
 
 ## Tunnel SSH
 
-Tab Tunnel: tunnel -L (locale) o -R (remoto) con ssh -N e uscita anticipata se la porta è occupata. Le definizioni sono persistite in ~/.ssh-dash/state.json: al riavvio compaiono come salvate (non avviate) con Riavvia/Rimuovi. Lo stato dei processi viene rilevato a ogni ciclo di refresh.
+Tab Tunnel: tunnel -L (locale) o -R (remoto) con ssh -N e uscita anticipata se la porta è occupata. I tunnel usano il loopback (127.0.0.1) e mostrano lo stato dell’avvio e gli errori di OpenSSH. Le definizioni sono persistite in ~/.ssh-dash/state.json: al riavvio compaiono come salvate (non avviate) con Riavvia/Rimuovi. La chiusura dell’app termina i tunnel attivi gestiti da SSH Dash.
 
 ## Chiavi SSH
 

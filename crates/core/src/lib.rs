@@ -27,5 +27,7 @@ pub use sftp::{
     delete_remote, download_file, join_remote, list_remote_dir, make_remote_dir, parent_remote,
     read_remote_text, remote_home, upload_file, RemoteEntry, RemoteListing,
 };
-pub use state::{load_state, save_state, state_path, PersistedState, TunnelDef};
+pub use state::{
+    state_path, Favorite, HostPreferences, PersistedState, StateStore, TunnelDef, WakeDestination,
+};
 pub use wol::{format_mac, mac_for_ip, magic_packet, parse_mac, wake_on_lan};
