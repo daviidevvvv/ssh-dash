@@ -111,6 +111,7 @@ impl HostState {
 enum Tab {
     Overview,
     Comparison,
+    Networks,
     Files,
     Terminal,
     Metrics,
@@ -683,7 +684,7 @@ impl SshDashApp {
         self.favorite_form_open = false;
         self.selected = index;
         self.ssh_details_open = false;
-        if self.tab != Tab::Comparison {
+        if !matches!(self.tab, Tab::Comparison | Tab::Networks) {
             self.tab = Tab::Overview;
         }
         self.rename_open = false;
@@ -750,6 +751,7 @@ impl SshDashApp {
             "terminal" => self.set_tab(Tab::Terminal, cx),
             "metrics" => self.set_tab(Tab::Metrics, cx),
             "comparison" => self.set_tab(Tab::Comparison, cx),
+            "networks" => self.set_tab(Tab::Networks, cx),
             "tunnels" => self.set_tab(Tab::Tunnels, cx),
             "keys" => self.set_tab(Tab::Keys, cx),
             "favorites" => self.set_tab(Tab::Favorites, cx),
@@ -3533,6 +3535,9 @@ impl SshDashApp {
             .hover(|style| style.bg(rgb(PANEL_HOVER)))
             .on_click(cx.listener(move |app, _event, _window, cx| {
                 app.auto_selected = true;
+                if app.tab == Tab::Networks {
+                    app.tab = Tab::Overview;
+                }
                 app.select_host(index);
                 cx.notify();
             }))
@@ -3661,6 +3666,7 @@ impl SshDashApp {
                 ("tab-favorites", "Preferiti", Tab::Favorites),
                 ("tab-keys", "Chiavi", Tab::Keys),
                 ("tab-tunnels", "Tunnel", Tab::Tunnels),
+                ("tab-networks", "Reti", Tab::Networks),
             ]
             .into_iter()
             .map(|(id, label, tab)| self.tab_chip(id, label, self.tab == tab, tab, cx)),
@@ -3668,6 +3674,9 @@ impl SshDashApp {
     }
 
     fn details(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.tab == Tab::Networks {
+            return self.networks_view(cx).into_any_element();
+        }
         let scroll_id = if self.tab == Tab::Overview {
             self.discovery.details_scroll_id()
         } else {
@@ -3801,6 +3810,7 @@ impl SshDashApp {
 
         match self.tab {
             Tab::Comparison => return self.comparison_view(cx).into_any_element(),
+            Tab::Networks => unreachable!("la scheda Reti è gestita prima del singolo host"),
             Tab::Files => {
                 column = column
                     .child(self.compact_status_strip(host, state))

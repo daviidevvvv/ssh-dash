@@ -673,7 +673,7 @@ impl SshDashApp {
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("Associa la rete da Gestisci reti per raggruppare i nuovi PC."),
+                    .child("Imposta il gruppo nella scheda Reti per raggruppare i nuovi PC."),
             );
         }
 
