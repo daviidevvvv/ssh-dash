@@ -2,8 +2,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Enter, Escape, Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use ssh_dash_core::{
     delete_remote, download_file, fetch_metrics, format_mac, generate_key, install_public_key,
@@ -18,8 +21,10 @@ use crate::wake::{wake_and_wait, WaitResult};
 
 mod discovery;
 mod favorites;
+mod history;
 
 use discovery::DiscoveryPanel;
+use history::ProbeHistory;
 
 const TCP_TIMEOUT: Duration = Duration::from_millis(2500);
 
@@ -86,7 +91,7 @@ fn format_size(size: u64) -> String {
 struct HostState {
     result: ProbeResult,
     checked_at: Option<Instant>,
-    latencies: std::collections::VecDeque<u128>,
+    history: ProbeHistory,
 }
 
 impl HostState {
@@ -94,7 +99,7 @@ impl HostState {
         Self {
             result: ProbeResult::pending(),
             checked_at: None,
-            latencies: std::collections::VecDeque::new(),
+            history: ProbeHistory::default(),
         }
     }
 
@@ -488,17 +493,11 @@ impl SshDashApp {
                     let previous = app.states.get(index).map(|state| state.result.status);
                     let new_status = result.status;
                     let result_detail = result.detail.clone();
-                    let result_latency = result.latency_ms;
                     let result_mac = result.mac;
                     if let Some(state) = app.states.get_mut(index) {
+                        state.history.record(result.status, result.latency_ms);
                         state.result = result;
                         state.checked_at = Some(Instant::now());
-                        if let Some(latency) = result_latency {
-                            state.latencies.push_back(latency);
-                            while state.latencies.len() > 60 {
-                                state.latencies.pop_front();
-                            }
-                        }
                     }
                     if let Some(mac) = result_mac {
                         if app.persisted.set_mac(&host.alias, mac) {
@@ -2875,43 +2874,57 @@ impl SshDashApp {
         }
     }
 
-    fn latency_sparkline(&self, state: &HostState) -> impl IntoElement {
-        if state.latencies.is_empty() {
-            return div().into_any_element();
-        }
-        let max = *state.latencies.iter().max().unwrap_or(&1);
-        let max_f = max.max(1) as f32;
-        let min = *state.latencies.iter().min().unwrap_or(&0);
-        let sum: u128 = state.latencies.iter().sum();
-        let avg = sum / state.latencies.len() as u128;
-        let color = status_color(state.result.status);
-        let bars: Vec<_> = state
-            .latencies
-            .iter()
-            .map(|value| {
-                let height = 3.0 + 21.0 * (*value as f32 / max_f);
-                div().w(px(3.0)).h(px(height)).bg(color)
-            })
-            .collect();
-        div()
+    fn probe_history(&self, history: &ProbeHistory) -> impl IntoElement {
+        let Some(summary) = history.summary() else {
+            return div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child("In attesa del primo controllo SSH")
+                .into_any_element();
+        };
+        let max = summary
+            .latency
+            .as_ref()
+            .map(|latency| latency.max)
+            .unwrap_or(1)
+            .max(1) as f32;
+        let bars = history.samples().map(|sample| {
+            let height = sample
+                .latency_ms
+                .map(|latency| 6.0 + 18.0 * latency as f32 / max)
+                .unwrap_or(6.0);
+            div()
+                .w(px(4.0))
+                .h(px(height))
+                .rounded_t_sm()
+                .bg(status_color(sample.status))
+        });
+        let mut content = div()
             .flex()
             .flex_col()
             .gap_1()
-            .overflow_hidden()
+            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                "Controlli SSH riusciti · {} su {} ({:.0}%)",
+                summary.online,
+                summary.total,
+                100.0 * summary.online as f64 / summary.total as f64
+            )))
             .child(
                 div()
                     .flex()
                     .items_end()
-                    .gap_0()
+                    .gap(px(1.0))
                     .h(px(26.0))
                     .overflow_hidden()
                     .children(bars),
-            )
-            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                "latenza: min {min} ms · media {avg} ms · max {max} ms (ultimi {})",
-                state.latencies.len()
-            )))
-            .into_any_element()
+            );
+        if let Some(latency) = summary.latency {
+            content = content.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                "Latenza TCP · min {} ms · media {} ms · max {} ms",
+                latency.min, latency.mean, latency.max
+            )));
+        }
+        content.into_any_element()
     }
 
     fn toast_allowed(&mut self, key: &str) -> bool {
@@ -3555,7 +3568,7 @@ impl SshDashApp {
                 self.info_row("Latenza", shown)
             })
             .child(self.info_row("Ultimo controllo", state.checked_text()))
-            .child(self.latency_sparkline(state));
+            .child(self.probe_history(&state.history));
 
         let mut column = div()
             .flex()
@@ -3766,57 +3779,58 @@ impl SshDashApp {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("SSH Dash"),
-                    )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{} host · {} online · aggiornato {}",
-                        self.hosts.len(),
-                        self.online_count(),
-                        self.last_refresh_text()
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(if self.hosts_loading {
+        let content =
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .pr_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("SSH Dash"),
+                        )
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "{} host · {} online · aggiornato {}",
+                            self.hosts.len(),
+                            self.online_count(),
+                            self.last_refresh_text()
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(
+                            if self.hosts_loading {
                                 "lettura configurazione SSH…"
                             } else if self.scanning {
                                 "scansione in corso…"
                             } else {
                                 ""
-                            }),
-                    )
-                    .child(self.action_button(
-                        "refresh-header",
-                        "Aggiorna",
-                        !self.hosts_loading,
-                        |app, cx| app.reload_hosts(cx),
-                        cx,
-                    )),
-            )
+                            },
+                        ))
+                        .child(
+                            Button::new("refresh-header")
+                                .primary()
+                                .label("Aggiorna")
+                                .disabled(self.hosts_loading)
+                                .on_click(cx.listener(|app, _, _, cx| app.reload_hosts(cx))),
+                        ),
+                );
+        TitleBar::new()
+            .h(px(72.0))
+            .bg(rgb(BG))
+            .border_color(rgb(BORDER))
+            .child(content)
     }
 }
 

@@ -18,7 +18,7 @@ Dashboard desktop nativa (Rust + GPUI Fast) per gli host SSH definiti in ~/.ssh/
 
 - Elenca gli alias espliciti in ~/.ssh/config e risolve i profili con OpenSSH. Gli alias equivalenti condividono una riga e sono visibili in Panoramica. Porte, utenti, chiavi o proxy diversi generano profili distinti.
 - Controlla ogni profilo con OpenSSH in modalità batch. Per le connessioni dirette verifica anche la porta TCP e usa il ping quando SSH non risponde. All'avvio seleziona automaticamente il primo profilo online.
-- Lista host con stato colorato, latenza (con sparkline min/media/max sugli ultimi 60 campioni), MAC noto e dettaglio dell'ultimo errore. Refresh automatico ogni 20 secondi e manuale.
+- Lista host con stato colorato, riepilogo degli ultimi 60 controlli SSH per profilo (riusciti, falliti e latenza TCP min/media/max delle connessioni riuscite), MAC noto e dettaglio dell'ultimo errore. Refresh automatico ogni 20 secondi e manuale.
 - Accendi e collegati usa Wake-on-LAN e attende fino a 90 secondi che SSH risponda. La scheda da aprire è configurabile per ogni PC in Preferiti.
 - Notifiche Windows quando un host va giu o torna online, e quando disco (>=90%) o memoria (>=95%) superano la soglia (solo al primo attraversamento).
 
