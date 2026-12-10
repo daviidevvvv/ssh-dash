@@ -1,0 +1,90 @@
+<p align="center"><img src="assets/logo.png" alt="SSH Dash logo" width="160"></p>
+
+<h1 align="center">SSH Dash</h1>
+
+<p align="center"><strong>Dashboard desktop nativa per i tuoi host SSH</strong><br>
+Stato in tempo reale, browser file SFTP, terminale interattivo, metriche, tunnel e gestione chiavi — in un'unica finestra.</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-1.100%2B-dea584?style=flat-square&logo=rust" alt="Rust">
+  <img src="https://img.shields.io/badge/GPUI%20Fast-0.1.22-2563eb?style=flat-square" alt="GPUI Fast">
+  <img src="https://img.shields.io/badge/Windows-10%2F11-0078d6?style=flat-square&logo=windows" alt="Windows">
+  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License">
+</p>
+
+Dashboard desktop nativa (Rust + GPUI Fast) per gli host SSH definiti in ~/.ssh/config.
+
+## Cosa fa
+
+- Legge gli host da ~/.ssh/config (alias multipli, HostName, User, Port, IdentityFile).
+- Sonda ogni host in parallelo: TCP sulla porta SSH, verifica autenticazione con ssh -o BatchMode=yes (mai prompt password), ping per distinguere spento da SSH non attivo. All'avvio seleziona automaticamente il primo host online.
+- Lista host con stato colorato, latenza (con sparkline min/media/max sugli ultimi 60 campioni), MAC noto e dettaglio dell'ultimo errore. Refresh automatico ogni 20 secondi e manuale.
+- Wake-on-LAN: magic packet usando il MAC salvato in locale o letto dalla tabella ARP.
+- Notifiche Windows quando un host va giu o torna online, e quando disco (>=90%) o memoria (>=95%) superano la soglia (solo al primo attraversamento).
+
+## Alias personalizzati
+
+Con Rinomina puoi dare a ogni PC un nome tuo: viene mostrato ovunque, sempre affiancato dal nome originale da ~/.ssh/config. Salvato in ~/.ssh-dash/state.json insieme a MAC noti, tunnel salvati e dimensione della finestra; ~/.ssh/config non viene mai modificato. Campo vuoto = nome originale.
+
+## Browser file SFTP
+
+Tab Browser file (Ctrl+B), tramite il client sftp di OpenSSH in modalita batch: navigazione cartelle, Anteprima testuale (max 64 KB), Scarica con dialog nativo, Carica file, Elimina con conferma (solo cartelle vuote per le directory).
+
+## Scopri host
+
+Pulsante Scopri host in Panoramica (o --discover all'avvio): mostra gli host presenti in known_hosts ma non ancora in config e avvia una scansione della sottorete locale /24 sulla porta 22 con banner SSH. Aggiungi scrive un blocco Host in ~/.ssh/config (prima crea un backup datato config-backup-<timestamp> nella stessa cartella) con alias discovered-<ultimo ottetto> e utente remoto opzionale, poi ricarica la lista senza riavviare l'app.
+
+## Impostazioni
+
+Card in fondo alla Panoramica, persistite in state.json: toggle notifiche toast, intervallo di scansione (10/20/60 s) e soglie di avviso disco/memoria (passi da 5%). Le notifiche di cambio stato host hanno un cooldown di 120 secondi per evitare raffiche in caso di flapping.
+
+## Terminale
+
+Tab Terminale, due modalita:
+
+- Comando singolo: eseguye un comando via SSH e mostra l'output (invio o Esegui), con scorciatoie hostname/whoami/pwd/uname.
+- Sessione interattiva: avvia una vera shell persistente via SSH (Avvia/Termina sessione); i comandi digitati vanno alla sessione e l'output arriva in streaming riga per riga.
+
+## Metriche live
+
+Tab Metriche: hostname remoto, sistema operativo, uptime umanizzato, carico CPU (load average su Linux, media % su Windows), memoria e disco con percentuali di utilizzo; avvisi visivi sopra soglia. Lettura con un singolo comando ottimizzato per piattaforma (PowerShell -EncodedCommand su Windows, script sh su Linux/Mac).
+
+## Tunnel SSH
+
+Tab Tunnel: tunnel -L (locale) o -R (remoto) con ssh -N, ServerAlive e uscita anticipata se la porta e occupata. Le definizioni sono persistite in ~/.ssh-dash/state.json: al riavvio compaiono come salvate (non avviate) con Riavvia/Rimuovi. Lo stato dei processi viene rilevato a ogni ciclo di refresh.
+
+## Chiavi SSH
+
+Tab Chiavi: elenca le coppie in ~/.ssh (tipo, commento, fingerprint SHA256, presenza della privata) con:
+
+- Genera chiave: nuova coppia ed25519 senza passphrase (ssh-keygen), nome configurabile;
+- Copia pubblica: chiave pubblica selezionata negli appunti;
+- Installa su host: aggiunge la chiave pubblica a authorized_keys dell'host selezionato (Unix: ~/.ssh/authorized_keys; Windows: profilo utente e, per gli amministratori, C:/ProgramData/ssh/administrators_authorized_keys), poi verifica l'accesso SSH.
+
+## Scorciatoie e avvio
+
+- Ctrl+B: Panoramica / Browser file
+- Ctrl+R: ricarica stato host, cartella corrente o metriche a seconda della tab
+
+~~~powershell
+cargo run -p ssh-dash                          # dashboard
+cargo run -p ssh-dash -- --files               # browser file subito
+cargo run -p ssh-dash -- --tab=terminal --session   # terminale con sessione interattiva
+cargo run -p ssh-dash -- --tab=metrics         # oppure keys, tunnels
+cargo test -p ssh-dash-core
+cargo run -p ssh-dash-core --example sftp_smoke -- packardbell
+cargo run -p ssh-dash-core --example metrics_smoke -- packardbell
+cargo run -p ssh-dash-core --example discover_smoke
+cargo run -p ssh-dash-core --example keys_smoke
+~~~
+
+## Struttura
+
+crates/core: parsing config SSH, probe, SFTP batch, esecuzione comandi/metriche, gestione chiavi, WOL, stato persistito (nessuna dipendenza GUI).
+crates/app: interfaccia GPUI (gpui-kit 0.13 con feature gpui-fast).
+
+## Prossimi passi
+
+- Avvio automatico dei tunnel salvati all'apertura dell'app (oggi: Riavvia manuale).
+- PTY con rendering da terminale reale (oggi: streaming riga per riga della shell).
+- Passphrase per le chiavi generate e supporto ssh-agent esplicito in UI.

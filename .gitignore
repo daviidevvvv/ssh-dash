@@ -1,0 +1,9 @@
+/target
+*.log
+*.exe
+*.pdb
+*.png
+!assets/logo.png
+Thumbs.db
+desktop.ini
+.DS_Store

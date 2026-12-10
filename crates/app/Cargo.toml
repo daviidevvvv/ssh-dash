@@ -1,0 +1,22 @@
+[package]
+name = "ssh-dash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ssh-dash"
+path = "src/main.rs"
+
+[dependencies]
+ssh-dash-core = { path = "../core" }
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+log = "0.4"
+env_logger = "0.11"
+rfd = "0.15"
+notify-rust = "4"
+arboard = "3"
+
+[build-dependencies]
+embed-resource = "3"

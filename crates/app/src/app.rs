@@ -1,0 +1,3961 @@
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+use gpui_kit::component::input::{Enter, Escape, Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::*;
+use ssh_dash_core::{
+    delete_remote, download_file, fetch_metrics, format_mac, generate_key, install_public_key,
+    join_remote, list_remote_dir, load_local_keys, load_ssh_config, load_state, mac_for_ip,
+    parent_remote, probe_host, read_remote_text, run_remote_command, save_state, ssh_shell_command,
+    upload_file, wake_on_lan, HostStatus, KeyInfo, PersistedState, ProbeResult, RemoteEntry,
+    RemoteListing, RemoteMetrics, SshHost, TunnelDef,
+};
+
+use ssh_dash_core::{
+    append_host_to_config, discover_ssh_hosts, known_host_entries, local_ipv4, ping_host,
+    subnet_base, DiscoveredHost,
+};
+
+const TCP_TIMEOUT: Duration = Duration::from_millis(2500);
+
+const BG: u32 = 0x0e1014;
+const PANEL: u32 = 0x14171d;
+const PANEL_HOVER: u32 = 0x1a1f29;
+const PANEL_SELECTED: u32 = 0x1b2230;
+const BORDER: u32 = 0x232833;
+const TEXT: u32 = 0xe6e9ef;
+const MUTED: u32 = 0x8a93a3;
+const ACCENT: u32 = 0x2563eb;
+const GREEN: u32 = 0x22c55e;
+const AMBER: u32 = 0xf59e0b;
+const YELLOW: u32 = 0xeab308;
+const RED: u32 = 0xef4444;
+const GRAY: u32 = 0x64748b;
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("creazione del runtime tokio")
+    })
+}
+
+fn status_color(status: HostStatus) -> Rgba {
+    match status {
+        HostStatus::Online => rgb(GREEN),
+        HostStatus::AuthFailed => rgb(AMBER),
+        HostStatus::SshUnreachable => rgb(YELLOW),
+        HostStatus::Offline => rgb(RED),
+        HostStatus::Unknown => rgb(GRAY),
+    }
+}
+
+fn display_name(name: &str) -> String {
+    let total = name.chars().count();
+    if total <= 64 {
+        name.to_string()
+    } else {
+        let head: String = name.chars().take(61).collect();
+        format!("{head}…")
+    }
+}
+
+fn format_size(size: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = size as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{size} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+struct HostState {
+    result: ProbeResult,
+    checked_at: Option<Instant>,
+    latencies: std::collections::VecDeque<u128>,
+}
+
+impl HostState {
+    fn waiting() -> Self {
+        Self {
+            result: ProbeResult::pending(),
+            checked_at: None,
+            latencies: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn latency_text(&self) -> String {
+        match (self.result.status, self.result.latency_ms) {
+            (HostStatus::Online, Some(ms)) => format!("{ms} ms"),
+            _ => String::new(),
+        }
+    }
+
+    fn checked_text(&self) -> String {
+        match self.checked_at {
+            Some(at) => format!("{}s fa", at.elapsed().as_secs()),
+            None => "mai".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Files,
+    Terminal,
+    Metrics,
+    Tunnels,
+    Keys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermKind {
+    Command,
+    Output,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct TermLine {
+    kind: TermKind,
+    text: String,
+}
+
+enum TermEvent {
+    Line(String),
+    Exited,
+}
+
+struct TermSession {
+    child: tokio::process::Child,
+    stdin_tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunnelSide {
+    Local,
+    Remote,
+}
+
+impl TunnelSide {
+    fn label(self) -> &'static str {
+        match self {
+            TunnelSide::Local => "Locale (-L)",
+            TunnelSide::Remote => "Remoto (-R)",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            TunnelSide::Local => "-L",
+            TunnelSide::Remote => "-R",
+        }
+    }
+}
+
+struct TunnelEntry {
+    id: u64,
+    host_alias: String,
+    side: TunnelSide,
+    local_port: u16,
+    remote_host: String,
+    remote_port: u16,
+    child: Option<std::process::Child>,
+    status: String,
+}
+
+fn make_tunnel_child(
+    host: &SshHost,
+    side: TunnelSide,
+    local_port: u16,
+    remote_host: &str,
+    remote_port: u16,
+) -> Result<std::process::Child, String> {
+    let spec = format!("{local_port}:{remote_host}:{remote_port}");
+    let mut command = std::process::Command::new("ssh");
+    command
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=5")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-o")
+        .arg("ServerAliveInterval=30");
+    if let Some(identity) = &host.identity_file {
+        command
+            .arg("-o")
+            .arg("IdentitiesOnly=yes")
+            .arg("-i")
+            .arg(identity);
+    }
+    command
+        .arg("-N")
+        .arg(side.flag())
+        .arg(&spec)
+        .arg("-p")
+        .arg(host.port.to_string())
+        .arg(host.ssh_target())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.spawn().map_err(|error| error.to_string())
+}
+
+fn show_toast(title: String, body: String) {
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .summary(&title)
+            .body(&body)
+            .show();
+    });
+}
+
+pub struct SshDashApp {
+    focus_handle: FocusHandle,
+    hosts: Vec<SshHost>,
+    states: Vec<HostState>,
+    selected: usize,
+    scanning: bool,
+    last_refresh: Option<Instant>,
+    notice: Option<String>,
+    auto_selected: bool,
+    persisted: PersistedState,
+    rename_input: Entity<InputState>,
+    rename_open: bool,
+    term_input: Entity<InputState>,
+    term_lines: Vec<TermLine>,
+    term_busy: bool,
+    term_generation: u64,
+    term_session: Option<TermSession>,
+    term_session_generation: u64,
+    pending_session: bool,
+    tun_local_input: Entity<InputState>,
+    tun_host_input: Entity<InputState>,
+    tun_remote_input: Entity<InputState>,
+    tunnel_side: TunnelSide,
+    tunnels: Vec<TunnelEntry>,
+    next_tunnel_id: u64,
+    metrics_data: Option<RemoteMetrics>,
+    metrics_loading: bool,
+    metrics_error: Option<String>,
+    metrics_generation: u64,
+    last_window_save: Option<Instant>,
+    prev_memory_pct: Option<f64>,
+    prev_disk_pct: Option<f64>,
+    keys: Vec<KeyInfo>,
+    keys_loading: bool,
+    keys_error: Option<String>,
+    keys_generation: u64,
+    selected_key: Option<usize>,
+    key_name_input: Entity<InputState>,
+    discovery_open: bool,
+    discovery_loading: bool,
+    discovered: Vec<DiscoveredHost>,
+    known_imports: Vec<String>,
+    discovery_error: Option<String>,
+    disc_subnet: String,
+    disc_user_input: Entity<InputState>,
+    toast_cooldown: std::collections::HashMap<String, Instant>,
+    tab: Tab,
+    files_path: String,
+    files_entries: Vec<RemoteEntry>,
+    files_loading: bool,
+    files_error: Option<String>,
+    files_generation: u64,
+    selected_file: Option<usize>,
+    preview_text: Option<String>,
+    preview_name: Option<String>,
+    confirm_delete: bool,
+}
+
+impl SshDashApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hosts = load_ssh_config().unwrap_or_else(|error| {
+            log::warn!("impossibile leggere ~/.ssh/config: {error}");
+            Vec::new()
+        });
+        let states = hosts.iter().map(|_| HostState::waiting()).collect();
+        let focus_handle = cx.focus_handle();
+        let persisted = load_state();
+        let rename_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Alias personalizzato (vuoto = nome originale)")
+        });
+        let term_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Comando remoto, es. hostname"));
+        let tun_local_input = cx.new(|cx| InputState::new(window, cx).placeholder("8080"));
+        let tun_host_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Host remoto (vuoto = IP host)"));
+        let tun_remote_input = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
+        tun_local_input.update(cx, |input, cx| input.set_value("8080", window, cx));
+        tun_remote_input.update(cx, |input, cx| input.set_value("22", window, cx));
+        let key_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Nome nuova chiave, es. id_ed25519_lavoro")
+        });
+        key_name_input.update(cx, |input, cx| {
+            input.set_value("id_ed25519_ssh-dash", window, cx)
+        });
+        let disc_user_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Utente SSH remoto (opzionale)"));
+        let restored_tunnels: Vec<TunnelEntry> = persisted
+            .tunnels
+            .iter()
+            .enumerate()
+            .map(|(index, def)| TunnelEntry {
+                id: index as u64 + 1,
+                host_alias: def.host_alias.clone(),
+                side: if def.side == "-R" {
+                    TunnelSide::Remote
+                } else {
+                    TunnelSide::Local
+                },
+                local_port: def.local_port,
+                remote_host: def.remote_host.clone(),
+                remote_port: def.remote_port,
+                child: None,
+                status: "salvata (non avviata)".to_string(),
+            })
+            .collect();
+        let next_tunnel_id = restored_tunnels.len() as u64 + 1;
+        let mut app = Self {
+            focus_handle: focus_handle.clone(),
+            hosts,
+            states,
+            selected: 0,
+            scanning: false,
+            last_refresh: None,
+            notice: None,
+            auto_selected: false,
+            persisted,
+            rename_input,
+            rename_open: false,
+            term_input,
+            term_lines: Vec::new(),
+            term_busy: false,
+            term_generation: 0,
+            term_session: None,
+            term_session_generation: 0,
+            pending_session: false,
+            tun_local_input,
+            tun_host_input,
+            tun_remote_input,
+            tunnel_side: TunnelSide::Local,
+            tunnels: restored_tunnels,
+            next_tunnel_id,
+            metrics_data: None,
+            metrics_loading: false,
+            metrics_error: None,
+            metrics_generation: 0,
+            last_window_save: None,
+            prev_memory_pct: None,
+            prev_disk_pct: None,
+            keys: Vec::new(),
+            keys_loading: false,
+            keys_error: None,
+            keys_generation: 0,
+            selected_key: None,
+            key_name_input,
+            discovery_open: false,
+            discovery_loading: false,
+            discovered: Vec::new(),
+            known_imports: Vec::new(),
+            discovery_error: None,
+            disc_subnet: String::new(),
+            disc_user_input,
+            toast_cooldown: std::collections::HashMap::new(),
+            tab: Tab::Overview,
+            files_path: String::new(),
+            files_entries: Vec::new(),
+            files_loading: false,
+            files_error: None,
+            files_generation: 0,
+            selected_file: None,
+            preview_text: None,
+            preview_name: None,
+            confirm_delete: false,
+        };
+        focus_handle.focus(window, cx);
+        app.start_scan(cx);
+        app.start_auto_refresh(cx);
+        app
+    }
+
+    fn start_scan(&mut self, cx: &mut Context<Self>) {
+        if self.scanning || self.hosts.is_empty() {
+            return;
+        }
+        self.scanning = true;
+        cx.notify();
+
+        let hosts = self.hosts.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(usize, ProbeResult)>();
+
+        runtime().spawn(async move {
+            let mut tasks = Vec::with_capacity(hosts.len());
+            for (index, host) in hosts.into_iter().enumerate() {
+                let sender = sender.clone();
+                tasks.push(tokio::spawn(async move {
+                    let result = probe_host(&host, TCP_TIMEOUT).await;
+                    let _ = sender.send((index, result));
+                }));
+            }
+            drop(sender);
+            for task in tasks {
+                let _ = task.await;
+            }
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Some((index, result)) = receiver.recv().await {
+                let updated = this.update(cx, |app, cx| {
+                    let Some(host) = app.hosts.get(index).cloned() else {
+                        cx.notify();
+                        return;
+                    };
+                    let previous = app.states.get(index).map(|state| state.result.status);
+                    let new_status = result.status;
+                    let result_detail = result.detail.clone();
+                    let result_latency = result.latency_ms;
+                    let result_mac = result.mac;
+                    if let Some(state) = app.states.get_mut(index) {
+                        state.result = result;
+                        state.checked_at = Some(Instant::now());
+                        if let Some(latency) = result_latency {
+                            state.latencies.push_back(latency);
+                            while state.latencies.len() > 60 {
+                                state.latencies.pop_front();
+                            }
+                        }
+                    }
+                    if let Some(mac) = result_mac {
+                        if app.persisted.set_mac(&host.alias, mac) {
+                            if let Err(error) = save_state(&app.persisted) {
+                                log::warn!("salvataggio MAC per {} fallito: {error}", host.alias);
+                            }
+                        }
+                    }
+                    if let Some(previous_status) = previous {
+                        if previous_status.is_online() && !new_status.is_online() {
+                            app.toast_host_down(&host.alias, new_status, result_detail);
+                        } else if !previous_status.is_online()
+                            && previous_status != HostStatus::Unknown
+                            && new_status.is_online()
+                        {
+                            app.toast_host_up(&host.alias);
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |app, cx| {
+                app.scanning = false;
+                app.last_refresh = Some(Instant::now());
+                if !app.auto_selected {
+                    app.auto_selected = true;
+                    if let Some(index) = app.states.iter().position(|s| s.result.status.is_online())
+                    {
+                        let was_tab = app.tab;
+                        app.select_host(index);
+                        if was_tab != Tab::Overview {
+                            app.tab = was_tab;
+                            match was_tab {
+                                Tab::Files => app.load_files(String::new(), cx),
+                                Tab::Metrics => app.fetch_metrics_selected(cx),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if app.pending_session {
+                    app.pending_session = false;
+                    let selected_online = app
+                        .hosts
+                        .get(app.selected)
+                        .and_then(|_| app.states.get(app.selected))
+                        .map(|state| state.result.status.is_online())
+                        .unwrap_or(false);
+                    if selected_online && app.tab == Tab::Terminal {
+                        app.start_terminal_session(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx| loop {
+            let interval = match this.update(cx, |app, _cx| app.persisted.refresh_interval()) {
+                Ok(interval) => interval,
+                Err(_) => break,
+            };
+            cx.background_executor().timer(interval).await;
+            if this
+                .update(cx, |app, cx| {
+                    app.start_scan(cx);
+                    app.poll_tunnels(cx);
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn wake_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        self.notice = Some(format!("Cerco il MAC di {}…", host.host_name));
+        cx.notify();
+
+        let cached_mac = self.persisted.mac_for(&host.alias);
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let found_mac = match cached_mac {
+                Some(mac) => Some(mac),
+                None => {
+                    let _ = ping_host(&host.host_name).await;
+                    mac_for_ip(&host.host_name).await
+                }
+            };
+            let message = match found_mac {
+                Some(mac) => match wake_on_lan(mac, std::net::Ipv4Addr::BROADCAST).await {
+                    Ok(()) => format!("Magic packet inviato a {} ({})", host.alias, format_mac(mac)),
+                    Err(error) => format!("Errore durante l'invio del magic packet: {error}"),
+                },
+                None => format!(
+                    "MAC non trovato per {}: serve una voce ARP recente (host acceso almeno una volta o ping recente)",
+                    host.host_name
+                ),
+            };
+            if let Some(mac) = found_mac {
+                let _ = this.update(cx, |app, _cx| {
+                    if app.persisted.set_mac(&host.alias, mac) {
+                        let _ = save_state(&app.persisted);
+                    }
+                });
+            }
+            let _ = this.update(cx, |app, cx| {
+                app.notice = Some(message);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_host(&mut self, index: usize) {
+        self.selected = index;
+        self.tab = Tab::Overview;
+        self.rename_open = false;
+        self.term_session_generation += 1;
+        if let Some(mut session) = self.term_session.take() {
+            let _ = session.child.start_kill();
+        }
+        self.term_generation += 1;
+        self.term_lines.clear();
+        self.term_busy = false;
+        self.metrics_generation += 1;
+        self.metrics_data = None;
+        self.metrics_loading = false;
+        self.metrics_error = None;
+        self.files_generation += 1;
+        self.files_path.clear();
+        self.files_entries.clear();
+        self.files_loading = false;
+        self.files_error = None;
+        self.selected_file = None;
+        self.preview_text = None;
+        self.preview_name = None;
+        self.confirm_delete = false;
+    }
+
+    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        match tab {
+            Tab::Files => {
+                if self.files_path.is_empty()
+                    && self.files_entries.is_empty()
+                    && !self.files_loading
+                {
+                    self.load_files(String::new(), cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Tab::Metrics => {
+                if self.metrics_data.is_none() && !self.metrics_loading {
+                    self.fetch_metrics_selected(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Tab::Keys => {
+                if self.keys.is_empty() && !self.keys_loading {
+                    self.load_keys(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            _ => cx.notify(),
+        }
+    }
+
+    fn open_files_tab(&mut self, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Files, cx);
+    }
+
+    pub fn open_tab_at_startup(&mut self, name: &str, cx: &mut Context<Self>) {
+        match name {
+            "terminal" => self.set_tab(Tab::Terminal, cx),
+            "metrics" => self.set_tab(Tab::Metrics, cx),
+            "tunnels" => self.set_tab(Tab::Tunnels, cx),
+            "keys" => self.set_tab(Tab::Keys, cx),
+            _ => self.open_files_tab(cx),
+        }
+    }
+
+    pub fn start_rename_at_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_rename(window, cx);
+    }
+
+    fn reload_files(&mut self, cx: &mut Context<Self>) {
+        let path = self.files_path.clone();
+        self.load_files(path, cx);
+    }
+
+    fn go_parent(&mut self, cx: &mut Context<Self>) {
+        if self.files_path.is_empty() {
+            return;
+        }
+        let parent = parent_remote(&self.files_path);
+        if parent != self.files_path {
+            self.load_files(parent, cx);
+        }
+    }
+
+    fn load_files(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        self.files_generation += 1;
+        let generation = self.files_generation;
+        self.files_loading = true;
+        self.files_error = None;
+        self.confirm_delete = false;
+        cx.notify();
+
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<(u64, Result<RemoteListing, String>)>();
+        runtime().spawn(async move {
+            let result = list_remote_dir(&host, &path).await;
+            let _ = sender.send((generation, result));
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some((generation, result)) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.files_generation != generation {
+                        return;
+                    }
+                    app.files_loading = false;
+                    match result {
+                        Ok(listing) => {
+                            app.files_path = listing.path;
+                            app.files_entries = listing.entries;
+                            app.selected_file = None;
+                            app.preview_text = None;
+                            app.preview_name = None;
+                        }
+                        Err(error) => {
+                            app.files_error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_entry_click(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.files_entries.get(index).cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.load_files(entry.path, cx);
+        } else {
+            self.selected_file = Some(index);
+            self.preview_text = None;
+            self.preview_name = None;
+            self.confirm_delete = false;
+            cx.notify();
+        }
+    }
+
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete = false;
+        cx.notify();
+    }
+
+    fn selected_entry(&self) -> Option<RemoteEntry> {
+        self.selected_file
+            .and_then(|index| self.files_entries.get(index).cloned())
+    }
+
+    fn download_selected(&mut self, cx: &mut Context<Self>) {
+        let (Some(entry), Some(host)) = (
+            self.selected_entry(),
+            self.hosts.get(self.selected).cloned(),
+        ) else {
+            return;
+        };
+        let Some(dest) = rfd::FileDialog::new()
+            .set_file_name(&entry.name)
+            .save_file()
+        else {
+            return;
+        };
+        self.notice = Some(format!("Download di {} in corso…", entry.name));
+        cx.notify();
+
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<Result<PathBuf, String>>();
+        runtime().spawn(async move {
+            let result = download_file(&host, &entry.path, &dest)
+                .await
+                .map(|()| dest.clone());
+            let _ = sender.send(result);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some(result) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    match result {
+                        Ok(path) => {
+                            app.notice = Some(format!("Scaricato in {}", path.display()));
+                        }
+                        Err(error) => {
+                            app.files_error = Some(format!("Download fallito: {error}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn upload_selected(&mut self, cx: &mut Context<Self>) {
+        if self.files_path.is_empty() {
+            self.files_error = Some("Apri prima una cartella remota".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        let Some(local) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        let Some(file_name) = local
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            self.files_error = Some("Nome file locale non valido".to_string());
+            cx.notify();
+            return;
+        };
+        let remote = join_remote(&self.files_path, &file_name);
+        let current = self.files_path.clone();
+        self.notice = Some(format!("Caricamento di {file_name} in corso…"));
+        cx.notify();
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
+        runtime().spawn(async move {
+            let result = upload_file(&host, &local, &remote).await;
+            let _ = sender.send(result);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some(result) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(()) => {
+                        app.notice = Some(format!("Caricato {file_name}"));
+                        app.load_files(current, cx);
+                    }
+                    Err(error) => {
+                        app.files_error = Some(format!("Caricamento fallito: {error}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_delete {
+            self.confirm_delete = true;
+            cx.notify();
+            return;
+        }
+        let (Some(entry), Some(host)) = (
+            self.selected_entry(),
+            self.hosts.get(self.selected).cloned(),
+        ) else {
+            return;
+        };
+        let current = self.files_path.clone();
+        self.notice = Some(format!("Eliminazione di {} in corso…", entry.name));
+        cx.notify();
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
+        runtime().spawn(async move {
+            let result = delete_remote(&host, &entry.path, entry.is_dir).await;
+            let _ = sender.send(result);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some(result) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(()) => {
+                        app.notice = Some(format!("Eliminato {}", entry.name));
+                        app.selected_file = None;
+                        app.preview_text = None;
+                        app.preview_name = None;
+                        app.confirm_delete = false;
+                        app.load_files(current, cx);
+                    }
+                    Err(error) => {
+                        app.confirm_delete = false;
+                        app.files_error = Some(format!("Eliminazione fallita: {error}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn preview_selected(&mut self, cx: &mut Context<Self>) {
+        let (Some(entry), Some(host)) = (
+            self.selected_entry(),
+            self.hosts.get(self.selected).cloned(),
+        ) else {
+            return;
+        };
+        if entry.is_dir {
+            return;
+        }
+        let generation = self.files_generation;
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<Result<String, String>>();
+        runtime().spawn(async move {
+            let result = read_remote_text(&host, &entry.path, 65536).await;
+            let _ = sender.send(result);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some(result) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.files_generation != generation {
+                        return;
+                    }
+                    match result {
+                        Ok(text) => {
+                            app.preview_name = Some(entry.name.clone());
+                            app.preview_text = Some(text);
+                        }
+                        Err(error) => {
+                            app.files_error = Some(format!("Anteprima non disponibile: {error}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remote_entry_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let entry = &self.files_entries[index];
+        let selected = self.selected_file == Some(index);
+        div()
+            .id(("remote-entry", index))
+            .flex()
+            .overflow_hidden()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(if selected {
+                rgb(PANEL_SELECTED)
+            } else {
+                rgb(0x10131a)
+            })
+            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+            .on_click(cx.listener(move |app, _event, _window, cx| {
+                app.on_entry_click(index, cx);
+            }))
+            .child(
+                div()
+                    .w(px(76.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if entry.is_dir {
+                        rgb(0x60a5fa)
+                    } else {
+                        rgb(MUTED)
+                    })
+                    .child(if entry.is_dir { "CARTELLA" } else { "FILE" }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().text_sm().truncate().child(display_name(&entry.name)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(entry.modified.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(if entry.is_dir {
+                        "—".to_string()
+                    } else {
+                        format_size(entry.size)
+                    }),
+            )
+    }
+
+    fn selected_file_card(&self, entry: &RemoteEntry, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(0x171b24))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(display_name(&entry.name)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format_size(entry.size)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.action_button(
+                        "file-preview",
+                        "Anteprima",
+                        true,
+                        |app, cx| app.preview_selected(cx),
+                        cx,
+                    ))
+                    .child(self.action_button(
+                        "file-download",
+                        "Scarica…",
+                        true,
+                        |app, cx| app.download_selected(cx),
+                        cx,
+                    ))
+                    .child(self.action_button(
+                        "file-delete",
+                        "Elimina",
+                        true,
+                        |app, cx| app.delete_selected(cx),
+                        cx,
+                    )),
+            );
+
+        if self.confirm_delete {
+            card = card
+                .child(div().text_xs().text_color(rgb(0xf3a3a3)).child(format!(
+                    "Eliminare {} dal PC remoto? Azione irreversibile.",
+                    entry.name
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.action_button(
+                            "file-delete-confirm",
+                            "Sì, elimina",
+                            true,
+                            |app, cx| app.delete_selected(cx),
+                            cx,
+                        ))
+                        .child(self.action_button(
+                            "file-delete-cancel",
+                            "Annulla",
+                            true,
+                            |app, cx| app.cancel_delete(cx),
+                            cx,
+                        )),
+                );
+        }
+        card
+    }
+
+    fn file_browser(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let path_text = if self.files_path.is_empty() {
+            "home remota".to_string()
+        } else {
+            self.files_path.clone()
+        };
+        let parent = parent_remote(&self.files_path);
+        let can_up = !self.files_path.is_empty() && parent != self.files_path;
+        let can_upload = !self.files_path.is_empty() && !self.files_loading;
+        let rows: Vec<_> = (0..self.files_entries.len())
+            .map(|index| self.remote_entry_row(index, cx))
+            .collect();
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(MUTED))
+                                    .child("PERCORSO REMOTO"),
+                            )
+                            .child(div().text_sm().truncate().child(path_text)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap_2()
+                            .child(self.action_button(
+                                "files-up",
+                                "Su",
+                                can_up,
+                                |app, cx| app.go_parent(cx),
+                                cx,
+                            ))
+                            .child(self.action_button(
+                                "files-reload",
+                                "Ricarica",
+                                !self.files_loading,
+                                |app, cx| app.reload_files(cx),
+                                cx,
+                            ))
+                            .child(self.action_button(
+                                "files-upload",
+                                "Carica file…",
+                                can_upload,
+                                |app, cx| app.upload_selected(cx),
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(if self.files_loading {
+                        "lettura cartella in corso…".to_string()
+                    } else {
+                        format!("{} elementi", self.files_entries.len())
+                    }),
+            );
+
+        if let Some(error) = &self.files_error {
+            card = card.child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(0x2a1416))
+                    .border_1()
+                    .border_color(rgb(0x5b2226))
+                    .text_xs()
+                    .text_color(rgb(0xf3a3a3))
+                    .child(error.clone()),
+            );
+        }
+
+        if rows.is_empty() && !self.files_loading {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Nessuna voce in questa cartella."),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(rows),
+            );
+        }
+
+        if let Some(index) = self.selected_file {
+            if let Some(entry) = self.files_entries.get(index) {
+                if !entry.is_dir {
+                    let entry = entry.clone();
+                    card = card.child(self.selected_file_card(&entry, cx));
+                }
+            }
+        }
+
+        if let (Some(text), Some(name)) = (&self.preview_text, &self.preview_name) {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(0x10131a))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child(format!("ANTEPRIMA — {name}")),
+                    )
+                    .child(div().text_xs().child(text.clone())),
+            );
+        }
+
+        card
+    }
+
+    fn host_display(&self, original: &str) -> String {
+        self.persisted.display_alias(original)
+    }
+
+    fn toast_host_down(&mut self, original: &str, status: HostStatus, detail: Option<String>) {
+        if !self.persisted.notifications_on() || !self.toast_allowed(&format!("{original}:down")) {
+            return;
+        }
+        let title = format!("SSH Dash: {} giu", self.host_display(original));
+        let body = format!(
+            "{} non risponde piu ({}){}",
+            original,
+            status.label(),
+            detail.map(|d| format!(": {d}")).unwrap_or_default()
+        );
+        show_toast(title, body);
+    }
+
+    fn toast_host_up(&mut self, original: &str) {
+        if !self.persisted.notifications_on() || !self.toast_allowed(&format!("{original}:up")) {
+            return;
+        }
+        show_toast(
+            format!("SSH Dash: {} di nuovo online", self.host_display(original)),
+            format!("{original} risponde di nuovo su SSH."),
+        );
+    }
+
+    fn maybe_save_window(&mut self, window: &Window) {
+        let now = Instant::now();
+        if self
+            .last_window_save
+            .map(|t| t.elapsed() < Duration::from_secs(5))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.last_window_save = Some(now);
+        let bounds = window.bounds();
+        let size = (
+            f32::from(bounds.size.width).round().max(0.0) as u32,
+            f32::from(bounds.size.height).round().max(0.0) as u32,
+        );
+        if size.0 >= 320 && size.1 >= 240 && self.persisted.window_size != Some(size) {
+            self.persisted.window_size = Some(size);
+            if let Err(error) = save_state(&self.persisted) {
+                log::warn!("salvataggio dimensione finestra fallito: {error}");
+            }
+        }
+    }
+
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        let current = self
+            .persisted
+            .custom_alias(&host.alias)
+            .unwrap_or("")
+            .to_string();
+        self.rename_input
+            .update(cx, |input, cx| input.set_value(current, window, cx));
+        self.rename_open = true;
+        self.rename_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn save_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            self.rename_open = false;
+            return;
+        };
+        let value = self.rename_input.read(cx).value().trim().to_string();
+        self.persisted.set_alias(&host.alias, Some(&value));
+        match save_state(&self.persisted) {
+            Ok(()) => {
+                self.notice = Some(if value.is_empty() {
+                    format!("Alias rimosso: vale di nuovo {}", host.alias)
+                } else {
+                    format!("Alias impostato: {value} (era {})", host.alias)
+                });
+            }
+            Err(error) => {
+                log::warn!("salvataggio alias fallito: {error}");
+                self.notice = Some(format!("Alias salvato in memoria, errore disco: {error}"));
+            }
+        }
+        self.rename_open = false;
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_open = false;
+        cx.notify();
+    }
+
+    fn rename_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("rename-open")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(28.0))
+            .px_3()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .cursor_pointer()
+            .on_click(cx.listener(|app, _event, window, cx| {
+                app.start_rename(window, cx);
+            }))
+            .child("Rinomina")
+    }
+
+    fn rename_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let original = self
+            .hosts
+            .get(self.selected)
+            .map(|host| host.alias.clone())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child(format!("ALIAS PERSONALIZZATO PER {original}")),
+            )
+            .child(
+                div()
+                    .on_action(cx.listener(|app, _action: &Enter, _window, cx| {
+                        app.save_rename(cx);
+                    }))
+                    .on_action(cx.listener(|app, _action: &Escape, _window, cx| {
+                        app.cancel_rename(cx);
+                    }))
+                    .child(Input::new(&self.rename_input)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Vuoto = torna al nome originale. Salvato in ~/.ssh-dash/state.json; ~/.ssh/config non viene modificato."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.action_button(
+                        "rename-save",
+                        "Salva alias",
+                        true,
+                        |app, cx| app.save_rename(cx),
+                        cx,
+                    ))
+                    .child(self.action_button(
+                        "rename-cancel",
+                        "Annulla",
+                        true,
+                        |app, cx| app.cancel_rename(cx),
+                        cx,
+                    )),
+            )
+    }
+
+    fn run_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let command = self.term_input.read(cx).value().trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        self.term_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if let Some(session) = &self.term_session {
+            self.term_lines.push(TermLine {
+                kind: TermKind::Command,
+                text: command.clone(),
+            });
+            let _ = session.stdin_tx.send(command);
+            cx.notify();
+            return;
+        }
+        if self.term_busy {
+            return;
+        }
+        self.run_terminal_command(command, cx);
+    }
+
+    fn run_terminal_command(&mut self, command: String, cx: &mut Context<Self>) {
+        if self.term_busy {
+            return;
+        }
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        self.term_generation += 1;
+        let generation = self.term_generation;
+        self.term_busy = true;
+        self.term_lines.push(TermLine {
+            kind: TermKind::Command,
+            text: command.clone(),
+        });
+        cx.notify();
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(
+            u64,
+            Result<ssh_dash_core::RemoteCommandOutput, String>,
+        )>();
+        runtime().spawn(async move {
+            let result = run_remote_command(&host, &command).await;
+            let _ = sender.send((generation, result));
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some((generation, result)) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.term_generation != generation {
+                        return;
+                    }
+                    app.term_busy = false;
+                    match result {
+                        Ok(output) => {
+                            if output.text.trim().is_empty() {
+                                app.term_lines.push(TermLine {
+                                    kind: TermKind::Output,
+                                    text: "(nessuna uscita)".to_string(),
+                                });
+                            } else {
+                                for line in output.text.lines() {
+                                    app.term_lines.push(TermLine {
+                                        kind: TermKind::Output,
+                                        text: line.to_string(),
+                                    });
+                                }
+                            }
+                            if !output.success {
+                                app.term_lines.push(TermLine {
+                                    kind: TermKind::Error,
+                                    text: "comando terminato con codice di uscita diverso da 0"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            app.term_lines.push(TermLine {
+                                kind: TermKind::Error,
+                                text: error,
+                            });
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn terminal_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let host_label = self
+            .hosts
+            .get(self.selected)
+            .map(|host| format!("{} ({})", self.host_display(&host.alias), host.ssh_target()))
+            .unwrap_or_default();
+        let quick: [(&'static str, &'static str); 4] = [
+            ("hostname", "hostname"),
+            ("whoami", "whoami"),
+            ("pwd / cd", "pwd"),
+            ("sistema", "uname -sr"),
+        ];
+        let chips: Vec<_> = quick
+            .iter()
+            .map(|(label, command)| {
+                let command: &'static str = command;
+                div()
+                    .id(format!("term-quick-{label}"))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(24.0))
+                    .px_2()
+                    .rounded_md()
+                    .bg(rgb(0x1f2430))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _event, _window, cx| {
+                        app.run_terminal_command(command.to_string(), cx);
+                    }))
+                    .child(*label)
+            })
+            .collect();
+
+        let session_active = self.term_session.is_some();
+        let session_controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if session_active {
+                        rgb(GREEN)
+                    } else {
+                        rgb(MUTED)
+                    })
+                    .child(if session_active {
+                        "Sessione interattiva attiva: i comandi vanno alla sessione"
+                    } else {
+                        "Sessione interattiva non attiva"
+                    }),
+            )
+            .child(if session_active {
+                self.action_button(
+                    "term-session-stop",
+                    "Termina sessione",
+                    true,
+                    |app, cx| app.stop_terminal_session(cx),
+                    cx,
+                )
+            } else {
+                self.action_button(
+                    "term-session-start",
+                    "Avvia sessione interattiva",
+                    !self.term_busy,
+                    |app, cx| app.start_terminal_session(cx),
+                    cx,
+                )
+            });
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("TERMINALE"),
+                    )
+                    .child(div().text_sm().child(host_label)),
+            )
+            .child(div().flex().gap_2().children(chips))
+            .child(session_controls);
+
+        if self.term_lines.is_empty() {
+            card = card.child(div().text_xs().text_color(rgb(MUTED)).child(
+                "Nessun comando eseguito. Scrivi un comando qui sotto e premi Invio o Esegui.",
+            ));
+        } else {
+            let lines: Vec<_> = self
+                .term_lines
+                .iter()
+                .map(|line| {
+                    let (prefix, color) = match line.kind {
+                        TermKind::Command => (">", rgb(0x93c5fd)),
+                        TermKind::Output => ("", rgb(TEXT)),
+                        TermKind::Error => ("!", rgb(0xf3a3a3)),
+                    };
+                    let text = if prefix.is_empty() {
+                        line.text.clone()
+                    } else {
+                        format!("{prefix} {}", line.text)
+                    };
+                    div().w_full().overflow_hidden().child(
+                        div()
+                            .text_xs()
+                            .font_family("Consolas")
+                            .text_color(color)
+                            .child(text),
+                    )
+                })
+                .collect();
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(lines),
+            );
+        }
+
+        if self.term_busy {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child("esecuzione in corso…"),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_action(cx.listener(|app, _action: &Enter, window, cx| {
+                            app.run_terminal(window, cx);
+                        }))
+                        .child(Input::new(&self.term_input)),
+                )
+                .child(
+                    div()
+                        .id("term-run")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(28.0))
+                        .px_3()
+                        .rounded_md()
+                        .bg(rgb(ACCENT))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|app, _event, window, cx| {
+                            app.run_terminal(window, cx);
+                        }))
+                        .child("Esegui"),
+                ),
+        )
+    }
+
+    fn fetch_metrics_selected(&mut self, cx: &mut Context<Self>) {
+        if self.metrics_loading {
+            return;
+        }
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        self.metrics_generation += 1;
+        let generation = self.metrics_generation;
+        self.metrics_loading = true;
+        self.metrics_error = None;
+        cx.notify();
+
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<(u64, Result<RemoteMetrics, String>)>();
+        runtime().spawn(async move {
+            let result = fetch_metrics(&host).await;
+            let _ = sender.send((generation, result));
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some((generation, result)) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.metrics_generation != generation {
+                        return;
+                    }
+                    app.metrics_loading = false;
+                    match result {
+                        Ok(metrics) => {
+                            app.check_metric_alerts(&metrics);
+                            app.metrics_data = Some(metrics);
+                        }
+                        Err(error) => {
+                            app.metrics_error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn metrics_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let data = self.metrics_data.as_ref();
+        let field = |value: Option<&String>| value.cloned().unwrap_or_else(|| "-".to_string());
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("METRICHE LIVE"),
+                    )
+                    .child(self.action_button(
+                        "metrics-refresh",
+                        "Aggiorna",
+                        !self.metrics_loading,
+                        |app, cx| app.fetch_metrics_selected(cx),
+                        cx,
+                    )),
+            )
+            .child(self.info_row("Hostname remoto", field(data.map(|m| &m.hostname))))
+            .child(self.info_row("Sistema operativo", field(data.map(|m| &m.os))))
+            .child(self.info_row("Uptime", field(data.map(|m| &m.uptime))))
+            .child(self.info_row("Carico CPU (load)", field(data.map(|m| &m.cpu))))
+            .child(self.info_row("Memoria", field(data.map(|m| &m.memory))))
+            .child(self.info_row("Disco", field(data.map(|m| &m.disk))))
+            .child({
+                let mut warnings: Vec<String> = Vec::new();
+                if let Some(pct) = data.and_then(|m| m.disk_used_pct) {
+                    if pct >= self.persisted.disk_threshold() {
+                        warnings.push(format!("Disco al {pct:.0}%"));
+                    }
+                }
+                if let Some(pct) = data.and_then(|m| m.memory_used_pct) {
+                    if pct >= self.persisted.memory_threshold() {
+                        warnings.push(format!("Memoria al {pct:.0}%"));
+                    }
+                }
+                if warnings.is_empty() {
+                    div()
+                } else {
+                    div()
+                        .mt_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(0x2a1a08))
+                        .border_1()
+                        .border_color(rgb(0x5b4014))
+                        .text_xs()
+                        .text_color(rgb(0xf3c97a))
+                        .child(format!("Attenzione: {}", warnings.join(" · ")))
+                }
+            });
+
+        if self.metrics_loading {
+            card = card.child(
+                div()
+                    .pt_2()
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child("lettura metriche in corso…"),
+            );
+        }
+        if let Some(error) = &self.metrics_error {
+            card = card.child(
+                div()
+                    .mt_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(0x2a1416))
+                    .border_1()
+                    .border_color(rgb(0x5b2226))
+                    .text_xs()
+                    .text_color(rgb(0xf3a3a3))
+                    .child(error.clone()),
+            );
+        }
+        card
+    }
+
+    fn poll_tunnels(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for tunnel in self.tunnels.iter_mut() {
+            if let Some(child) = tunnel.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        tunnel.child = None;
+                        tunnel.status = format!("terminato ({status})");
+                        changed = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tunnel.child = None;
+                        tunnel.status = format!("errore: {error}");
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn stop_tunnel(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(tunnel) = self.tunnels.iter_mut().find(|t| t.id == id) {
+            if let Some(mut child) = tunnel.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            tunnel.status = "fermato (riavviabile)".to_string();
+        }
+        cx.notify();
+    }
+
+    fn add_tunnel(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        let local_port: u16 = self
+            .tun_local_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let remote_port: u16 = self
+            .tun_remote_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if local_port == 0 || remote_port == 0 {
+            self.notice = Some("Porte tunnel non valide: controlla i campi porta".to_string());
+            cx.notify();
+            return;
+        }
+        let remote_host_raw = self.tun_host_input.read(cx).value().trim().to_string();
+        let remote_host = if remote_host_raw.is_empty() {
+            host.host_name.clone()
+        } else {
+            remote_host_raw
+        };
+        let flag = match self.tunnel_side {
+            TunnelSide::Local => "-L",
+            TunnelSide::Remote => "-R",
+        };
+        let spec = format!("{local_port}:{remote_host}:{remote_port}");
+        let mut command = std::process::Command::new("ssh");
+        command
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg("-o")
+            .arg("ConnectTimeout=5")
+            .arg("-o")
+            .arg("StrictHostKeyChecking=accept-new")
+            .arg("-o")
+            .arg("ExitOnForwardFailure=yes")
+            .arg("-o")
+            .arg("ServerAliveInterval=30");
+        if let Some(identity) = &host.identity_file {
+            command
+                .arg("-o")
+                .arg("IdentitiesOnly=yes")
+                .arg("-i")
+                .arg(identity);
+        }
+        command
+            .arg("-N")
+            .arg(flag)
+            .arg(&spec)
+            .arg("-p")
+            .arg(host.port.to_string())
+            .arg(host.ssh_target())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        match command.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                let id = self.next_tunnel_id;
+                self.next_tunnel_id += 1;
+                let side = self.tunnel_side;
+                self.tunnels.push(TunnelEntry {
+                    id,
+                    host_alias: host.alias.clone(),
+                    side,
+                    local_port,
+                    remote_host: remote_host.clone(),
+                    remote_port,
+                    child: Some(child),
+                    status: format!("attivo (PID {pid})"),
+                });
+                self.persisted.tunnels.push(TunnelDef {
+                    host_alias: host.alias.clone(),
+                    side: side.flag().to_string(),
+                    local_port,
+                    remote_host,
+                    remote_port,
+                });
+                let _ = save_state(&self.persisted);
+                self.notice = Some(format!(
+                    "Tunnel {} avviato via {}",
+                    flag,
+                    self.host_display(&host.alias)
+                ));
+            }
+            Err(error) => {
+                self.notice = Some(format!("Tunnel non avviato: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn side_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        side: TunnelSide,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.tunnel_side == side;
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .h(px(28.0))
+            .px_3()
+            .rounded_md()
+            .bg(if active { rgb(ACCENT) } else { rgb(PANEL) })
+            .border_1()
+            .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+            .text_xs()
+            .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _event, _window, cx| {
+                app.tunnel_side = side;
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn tunnel_row(&self, tunnel: &TunnelEntry, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = tunnel.id;
+        let active = tunnel.child.is_some();
+        div()
+            .id(("tunnel-row", id))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(0x10131a))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if active { rgb(GREEN) } else { rgb(MUTED) })
+                    .child(tunnel.side.label()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().text_sm().truncate().child(format!(
+                        "{} -> {}:{}",
+                        tunnel.local_port, tunnel.remote_host, tunnel.remote_port
+                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(tunnel.status.clone()),
+                    ),
+            )
+            .child(if active {
+                div()
+                    .id(("tunnel-stop", id))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(26.0))
+                    .px_3()
+                    .rounded_md()
+                    .bg(rgb(0x7f1d1d))
+                    .text_color(rgb(0xffffff))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _event, _window, cx| {
+                        app.stop_tunnel(id, cx);
+                    }))
+                    .child("Ferma")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(("tunnel-start", id))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(26.0))
+                            .px_3()
+                            .rounded_md()
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |app, _event, _window, cx| {
+                                app.start_tunnel_by_id(id, cx);
+                            }))
+                            .child("Riavvia"),
+                    )
+                    .child(
+                        div()
+                            .id(("tunnel-remove", id))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(26.0))
+                            .px_3()
+                            .rounded_md()
+                            .bg(rgb(0x1f2430))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |app, _event, _window, cx| {
+                                app.remove_tunnel(id, cx);
+                            }))
+                            .child("Rimuovi"),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn tunnels_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let host_label = self
+            .hosts
+            .get(self.selected)
+            .map(|host| self.host_display(&host.alias))
+            .unwrap_or_default();
+        let rows: Vec<_> = self
+            .tunnels
+            .iter()
+            .map(|tunnel| self.tunnel_row(tunnel, cx))
+            .collect();
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("TUNNEL SSH"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "Inoltro tramite {host_label}. ServerAlive attivo, uscita anticipata se la porta e occupata."
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(104.0))
+                            .flex_none()
+                            .child(Input::new(&self.tun_local_input)),
+                    )
+                    .child(self.side_chip("tun-side-local", "Locale (-L)", TunnelSide::Local, cx))
+                    .child(self.side_chip("tun-side-remote", "Remoto (-R)", TunnelSide::Remote, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.tun_host_input)),
+                    )
+                    .child(
+                        div()
+                            .w(px(84.0))
+                            .flex_none()
+                            .child(Input::new(&self.tun_remote_input)),
+                    )
+                    .child(self.action_button(
+                        "tunnel-add",
+                        "Aggiungi tunnel",
+                        true,
+                        |app, cx| app.add_tunnel(cx),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Formato: porta locale, direzione, host di destinazione (vuoto = IP dell host selezionato), porta remota."),
+            );
+
+        if let Some(notice) = &self.notice {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child(notice.clone()),
+            );
+        }
+
+        if rows.is_empty() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Nessun tunnel attivo."),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(rows),
+            );
+        }
+        card
+    }
+
+    fn start_terminal_session(&mut self, cx: &mut Context<Self>) {
+        if self.term_session.is_some() || self.term_busy {
+            return;
+        }
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        self.term_session_generation += 1;
+        let generation = self.term_session_generation;
+
+        let spawned = ssh_shell_command(&host).spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                self.term_lines.push(TermLine {
+                    kind: TermKind::Error,
+                    text: format!("avvio sessione fallito: {error}"),
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let (Some(mut stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            self.term_lines.push(TermLine {
+                kind: TermKind::Error,
+                text: "sessione: stdin/stdout non disponibili".to_string(),
+            });
+            let _ = child.start_kill();
+            cx.notify();
+            return;
+        };
+
+        let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::unbounded_channel::<String>();
+        runtime().spawn(async move {
+            while let Some(command) = rx_cmd.recv().await {
+                if stdin.write_all(command.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdin.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                let _ = stdin.flush().await;
+            }
+        });
+        let (tx_ev, mut rx_ev) = tokio::sync::mpsc::unbounded_channel::<TermEvent>();
+        let tx_err = tx_ev.clone();
+        runtime().spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("Pseudo-terminal will not be allocated") {
+                    continue;
+                }
+                if tx_err
+                    .send(TermEvent::Line(format!("[stderr] {line}")))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        runtime().spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut buf = [0u8; 4096];
+            let mut pending = String::new();
+            'read_loop: loop {
+                match tokio::time::timeout(Duration::from_millis(300), reader.read(&mut buf)).await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(n)) => {
+                        pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        while let Some(pos) = pending.find('\n') {
+                            let line: String = pending.drain(..=pos).collect();
+                            let clean = line.trim_end_matches(['\n', '\r']).to_string();
+                            if tx_ev.send(TermEvent::Line(clean)).is_err() {
+                                break 'read_loop;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if !pending.is_empty() {
+                            let _ = tx_ev.send(TermEvent::Line(std::mem::take(&mut pending)));
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let _ = tx_ev.send(TermEvent::Line(pending));
+            }
+            let _ = tx_ev.send(TermEvent::Exited);
+        });
+
+        self.term_session = Some(TermSession {
+            child,
+            stdin_tx: tx_cmd,
+        });
+        self.term_lines.push(TermLine {
+            kind: TermKind::Command,
+            text: format!(
+                "[sessione interattiva avviata su {}]",
+                self.host_display(&host.alias)
+            ),
+        });
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Some(event) = rx_ev.recv().await {
+                let updated = this.update(cx, |app, cx| {
+                    if app.term_session_generation != generation {
+                        return;
+                    }
+                    match event {
+                        TermEvent::Line(text) => {
+                            app.term_lines.push(TermLine {
+                                kind: TermKind::Output,
+                                text,
+                            });
+                        }
+                        TermEvent::Exited => {
+                            app.term_session = None;
+                            app.term_lines.push(TermLine {
+                                kind: TermKind::Error,
+                                text: "(sessione terminata)".to_string(),
+                            });
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn stop_terminal_session(&mut self, cx: &mut Context<Self>) {
+        self.term_session_generation += 1;
+        if let Some(mut session) = self.term_session.take() {
+            let _ = session.child.start_kill();
+            self.term_lines.push(TermLine {
+                kind: TermKind::Error,
+                text: "(sessione terminata dall'utente)".to_string(),
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn start_terminal_session_at_startup(&mut self, cx: &mut Context<Self>) {
+        // Rimandata a fine prima scansione: nel frattempo viene selezionato
+        // automaticamente il primo host online.
+        self.pending_session = true;
+        cx.notify();
+    }
+
+    fn load_keys(&mut self, cx: &mut Context<Self>) {
+        if self.keys_loading {
+            return;
+        }
+        self.keys_generation += 1;
+        let generation = self.keys_generation;
+        self.keys_loading = true;
+        self.keys_error = None;
+        cx.notify();
+
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<(u64, Result<Vec<KeyInfo>, String>)>();
+        runtime().spawn(async move {
+            let result = load_local_keys().await;
+            let _ = sender.send((generation, result));
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some((generation, result)) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.keys_generation != generation {
+                        return;
+                    }
+                    app.keys_loading = false;
+                    match result {
+                        Ok(keys) => {
+                            let had_selection = app.selected_key.is_some();
+                            app.keys = keys;
+                            if !had_selection {
+                                app.selected_key = (!app.keys.is_empty()).then_some(0);
+                            }
+                        }
+                        Err(error) => {
+                            app.keys_error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn generate_key_selected(&mut self, cx: &mut Context<Self>) {
+        if self.keys_loading {
+            return;
+        }
+        let name = self.key_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.keys_error = Some("Inserisci un nome per la nuova chiave".to_string());
+            cx.notify();
+            return;
+        }
+        self.keys_generation += 1;
+        let generation = self.keys_generation;
+        self.keys_loading = true;
+        self.keys_error = None;
+        cx.notify();
+
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<(u64, Result<KeyInfo, String>)>();
+        runtime().spawn(async move {
+            let result = generate_key(&name).await;
+            let _ = sender.send((generation, result));
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some((generation, result)) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.keys_generation != generation {
+                        return;
+                    }
+                    app.keys_loading = false;
+                    match result {
+                        Ok(info) => {
+                            app.notice = Some(format!("Chiave {} generata", info.name));
+                            app.load_keys(cx);
+                        }
+                        Err(error) => {
+                            app.keys_error = Some(error);
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn install_selected_key(&mut self, cx: &mut Context<Self>) {
+        if self.keys_loading {
+            return;
+        }
+        let (Some(key), Some(host)) = (
+            self.selected_key.and_then(|i| self.keys.get(i).cloned()),
+            self.hosts.get(self.selected).cloned(),
+        ) else {
+            return;
+        };
+        self.keys_generation += 1;
+        let generation = self.keys_generation;
+        self.keys_loading = true;
+        self.keys_error = None;
+        cx.notify();
+
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::unbounded_channel::<(u64, Result<(), String>)>();
+        let host_for_install = host.clone();
+        runtime().spawn(async move {
+            let result = async {
+                let text = tokio::fs::read_to_string(&key.public_path)
+                    .await
+                    .map_err(|error| format!("lettura chiave pubblica fallita: {error}"))?;
+                install_public_key(&host_for_install, &text).await?;
+                let verify = run_remote_command(&host_for_install, "exit 0").await?;
+                if verify.success {
+                    Ok(())
+                } else {
+                    Err("chiave installata ma verifica accesso SSH fallita".to_string())
+                }
+            }
+            .await;
+            let _ = sender.send((generation, result));
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some((generation, result)) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    if app.keys_generation != generation {
+                        return;
+                    }
+                    app.keys_loading = false;
+                    match result {
+                        Ok(()) => {
+                            app.notice = Some(format!(
+                                "Chiave {} installata su {} e accesso verificato",
+                                key.name,
+                                app.host_display(&host.alias)
+                            ));
+                        }
+                        Err(error) => {
+                            app.keys_error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn copy_selected_key(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_key.and_then(|i| self.keys.get(i).cloned()) else {
+            return;
+        };
+        match std::fs::read_to_string(&key.public_path) {
+            Ok(text) => {
+                match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+                    Ok(()) => {
+                        self.notice = Some(format!(
+                            "Chiave pubblica {} copiata negli appunti",
+                            key.name
+                        ));
+                    }
+                    Err(error) => {
+                        self.notice = Some(format!("Copia negli appunti fallita: {error}"));
+                    }
+                }
+            }
+            Err(error) => {
+                self.notice = Some(format!("Lettura chiave pubblica fallita: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn key_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = &self.keys[index];
+        let selected = self.selected_key == Some(index);
+        div()
+            .id(("key-row", index))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(if selected {
+                rgb(PANEL_SELECTED)
+            } else {
+                rgb(0x10131a)
+            })
+            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+            .on_click(cx.listener(move |app, _event, _window, cx| {
+                app.selected_key = Some(index);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(84.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x60a5fa))
+                    .child(key.key_type.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().text_sm().truncate().child(key.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .truncate()
+                            .child(format!("{} · {}", key.comment, key.fingerprint)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(if key.private_path.is_some() {
+                        "privata+pubblica"
+                    } else {
+                        "solo pubblica"
+                    }),
+            )
+    }
+
+    fn keys_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = self.hosts.get(self.selected);
+        let host_label = host
+            .map(|h| self.host_display(&h.alias))
+            .unwrap_or_default();
+        let rows: Vec<_> = (0..self.keys.len())
+            .map(|index| self.key_row(index, cx))
+            .collect();
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("CHIAVI SSH LOCALI (~/.ssh)"),
+                    )
+                    .child(self.action_button(
+                        "keys-reload",
+                        "Ricarica",
+                        !self.keys_loading,
+                        |app, cx| app.load_keys(cx),
+                        cx,
+                    )),
+            );
+
+        if self.keys_loading {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child("lettura chiavi in corso…"),
+            );
+        }
+        if let Some(error) = &self.keys_error {
+            card = card.child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(0x2a1416))
+                    .border_1()
+                    .border_color(rgb(0x5b2226))
+                    .text_xs()
+                    .text_color(rgb(0xf3a3a3))
+                    .child(error.clone()),
+            );
+        }
+
+        if rows.is_empty() && !self.keys_loading {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Nessuna chiave pubblica trovata in ~/.ssh. Generane una qui sotto."),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(rows),
+            );
+        }
+
+        if let Some(index) = self.selected_key {
+            if let Some(key) = self.keys.get(index) {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(rgb(0x171b24))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{} → {}", key.name, host_label)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(self.action_button(
+                                    "key-copy",
+                                    "Copia pubblica",
+                                    true,
+                                    |app, cx| app.copy_selected_key(cx),
+                                    cx,
+                                ))
+                                .child(self.action_button(
+                                    "key-install",
+                                    "Installa su host",
+                                    !self.keys_loading,
+                                    |app, cx| app.install_selected_key(cx),
+                                    cx,
+                                )),
+                        ),
+                );
+            }
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.key_name_input)),
+                )
+                .child(self.action_button(
+                    "key-generate",
+                    "Genera chiave",
+                    !self.keys_loading,
+                    |app, cx| app.generate_key_selected(cx),
+                    cx,
+                )),
+        );
+        card.child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child("Generazione ed25519 senza passphrase. Installazione: authorized_keys su Unix, profilo utente (e administrators_authorized_keys per gli admin) su Windows."),
+        )
+    }
+
+    fn start_tunnel_by_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(entry) = self.tunnels.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if entry.child.is_some() {
+            return;
+        }
+        let (alias, side, local_port, remote_host, remote_port) = (
+            entry.host_alias.clone(),
+            entry.side,
+            entry.local_port,
+            entry.remote_host.clone(),
+            entry.remote_port,
+        );
+        let Some(host) = self.hosts.iter().find(|h| h.alias == alias).cloned() else {
+            self.notice = Some(format!("Host tunnel {alias} non presente in ~/.ssh/config"));
+            cx.notify();
+            return;
+        };
+        match make_tunnel_child(&host, side, local_port, &remote_host, remote_port) {
+            Ok(child) => {
+                let pid = child.id();
+                if let Some(entry) = self.tunnels.iter_mut().find(|t| t.id == id) {
+                    entry.child = Some(child);
+                    entry.status = format!("attivo (PID {pid})");
+                }
+                self.notice = Some(format!(
+                    "Tunnel {} riavviato via {}",
+                    side.flag(),
+                    self.host_display(&alias)
+                ));
+            }
+            Err(error) => {
+                if let Some(entry) = self.tunnels.iter_mut().find(|t| t.id == id) {
+                    entry.status = format!("avvio fallito: {error}");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_tunnel(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(position) = self.tunnels.iter().position(|t| t.id == id) {
+            let entry = self.tunnels.remove(position);
+            if let Some(mut child) = entry.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.persisted.tunnels.retain(|def| {
+                !(def.host_alias == entry.host_alias
+                    && def.side == entry.side.flag()
+                    && def.local_port == entry.local_port
+                    && def.remote_host == entry.remote_host
+                    && def.remote_port == entry.remote_port)
+            });
+            let _ = save_state(&self.persisted);
+        }
+        cx.notify();
+    }
+
+    fn check_metric_alerts(&mut self, metrics: &RemoteMetrics) {
+        let Some(host) = self.hosts.get(self.selected).cloned() else {
+            return;
+        };
+        let display = self.host_display(&host.alias);
+        let disk_thr = self.persisted.disk_threshold();
+        let mem_thr = self.persisted.memory_threshold();
+        let notifications_on = self.persisted.notifications_on();
+        if let Some(pct) = metrics.disk_used_pct {
+            if pct >= disk_thr
+                && notifications_on
+                && self.prev_disk_pct.map(|v| v < disk_thr).unwrap_or(true)
+            {
+                show_toast(
+                    format!("SSH Dash: disco quasi pieno su {display}"),
+                    format!("{}: disco al {pct:.0}% di utilizzo", host.alias),
+                );
+            }
+            self.prev_disk_pct = Some(pct);
+        }
+        if let Some(pct) = metrics.memory_used_pct {
+            if pct >= mem_thr
+                && notifications_on
+                && self.prev_memory_pct.map(|v| v < mem_thr).unwrap_or(true)
+            {
+                show_toast(
+                    format!("SSH Dash: memoria quasi esaurita su {display}"),
+                    format!("{}: memoria al {pct:.0}% di utilizzo", host.alias),
+                );
+            }
+            self.prev_memory_pct = Some(pct);
+        }
+    }
+
+    fn latency_sparkline(&self, state: &HostState) -> impl IntoElement {
+        if state.latencies.is_empty() {
+            return div().into_any_element();
+        }
+        let max = *state.latencies.iter().max().unwrap_or(&1);
+        let max_f = max.max(1) as f32;
+        let min = *state.latencies.iter().min().unwrap_or(&0);
+        let sum: u128 = state.latencies.iter().sum();
+        let avg = sum / state.latencies.len() as u128;
+        let color = status_color(state.result.status);
+        let bars: Vec<_> = state
+            .latencies
+            .iter()
+            .map(|value| {
+                let height = 3.0 + 21.0 * (*value as f32 / max_f);
+                div().w(px(3.0)).h(px(height)).bg(color)
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_0()
+                    .h(px(26.0))
+                    .overflow_hidden()
+                    .children(bars),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                "latenza: min {min} ms · media {avg} ms · max {max} ms (ultimi {})",
+                state.latencies.len()
+            )))
+            .into_any_element()
+    }
+
+    fn toast_allowed(&mut self, key: &str) -> bool {
+        if let Some(at) = self.toast_cooldown.get(key) {
+            if at.elapsed() < Duration::from_secs(120) {
+                return false;
+            }
+        }
+        self.toast_cooldown.insert(key.to_string(), Instant::now());
+        true
+    }
+
+    fn persist_settings(&mut self) {
+        if let Err(error) = save_state(&self.persisted) {
+            log::warn!("salvataggio impostazioni fallito: {error}");
+        }
+    }
+
+    fn toggle_notifications(&mut self, cx: &mut Context<Self>) {
+        let on = !self.persisted.notifications_on();
+        self.persisted.notifications_enabled = Some(on);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn set_refresh_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
+        self.persisted.refresh_secs = Some(secs);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn adjust_disk_threshold(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let current = self.persisted.disk_threshold();
+        self.persisted.threshold_disk_pct = Some((current + delta as f64).clamp(50.0, 99.0));
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn adjust_memory_threshold(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let current = self.persisted.memory_threshold();
+        self.persisted.threshold_memory_pct = Some((current + delta as f64).clamp(50.0, 99.0));
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn compact_status_strip(&self, host: &SshHost, state: &HostState) -> impl IntoElement {
+        let latency = state.latency_text();
+        let latency_shown = if latency.trim().is_empty() {
+            "-".to_string()
+        } else {
+            latency
+        };
+        let mac = self
+            .persisted
+            .mac_for(&host.alias)
+            .map(format_mac)
+            .unwrap_or_else(|| "-".to_string());
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(format!(
+                "{} · {} · latenza {} · MAC {} · controllo {}",
+                host.endpoint(),
+                host.user.clone().unwrap_or_else(|| "(default)".to_string()),
+                latency_shown,
+                mac,
+                state.checked_text()
+            ))
+    }
+
+    fn compute_known_imports(&self) -> Vec<String> {
+        let configured: Vec<String> = self.hosts.iter().map(|h| h.host_name.clone()).collect();
+        known_host_entries()
+            .into_iter()
+            .filter(|entry| !configured.contains(entry))
+            .collect()
+    }
+
+    fn reload_hosts(&mut self, cx: &mut Context<Self>) {
+        let new_hosts = load_ssh_config().unwrap_or_else(|error| {
+            log::warn!("rilettura ~/.ssh/config fallita: {error}");
+            Vec::new()
+        });
+        let old_alias = self.hosts.get(self.selected).map(|h| h.alias.clone());
+        let mut new_states = Vec::with_capacity(new_hosts.len());
+        for host in &new_hosts {
+            match self
+                .hosts
+                .iter()
+                .position(|existing| existing.alias == host.alias)
+            {
+                Some(position) => {
+                    let result = self.states[position].result.clone();
+                    let checked_at = self.states[position].checked_at;
+                    let latencies = std::mem::take(&mut self.states[position].latencies);
+                    new_states.push(HostState {
+                        result,
+                        checked_at,
+                        latencies,
+                    });
+                }
+                None => new_states.push(HostState::waiting()),
+            }
+        }
+        self.hosts = new_hosts;
+        self.states = new_states;
+        if let Some(alias) = old_alias {
+            if let Some(position) = self.hosts.iter().position(|h| h.alias == alias) {
+                self.selected = position;
+            }
+        }
+        if self.selected >= self.hosts.len() {
+            self.selected = 0;
+        }
+        self.known_imports = self.compute_known_imports();
+        cx.notify();
+    }
+
+    fn open_discovery(&mut self, cx: &mut Context<Self>) {
+        self.discovery_open = true;
+        self.known_imports = self.compute_known_imports();
+        if let Some(ip) = local_ipv4() {
+            self.disc_subnet = format!("{}/24", subnet_base(ip));
+        }
+        cx.notify();
+    }
+
+    pub fn open_discovery_at_startup(&mut self, cx: &mut Context<Self>) {
+        self.open_discovery(cx);
+        self.start_discovery_scan(cx);
+    }
+
+    fn close_discovery(&mut self, cx: &mut Context<Self>) {
+        self.discovery_open = false;
+        cx.notify();
+    }
+
+    fn start_discovery_scan(&mut self, cx: &mut Context<Self>) {
+        if self.discovery_loading {
+            return;
+        }
+        let Some(ip) = local_ipv4() else {
+            self.discovery_error = Some("IP locale non determinabile".to_string());
+            cx.notify();
+            return;
+        };
+        let base = subnet_base(ip);
+        self.disc_subnet = format!("{base}/24");
+        self.discovery_loading = true;
+        self.discovery_error = None;
+        self.discovered.clear();
+        cx.notify();
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<DiscoveredHost>>();
+        runtime().spawn(async move {
+            let found = discover_ssh_hosts(base).await;
+            let _ = sender.send(found);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Some(found) = receiver.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.discovery_loading = false;
+                    app.discovered = found;
+                    app.known_imports = app.compute_known_imports();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn add_discovered_host_from(&mut self, ip: String, cx: &mut Context<Self>) {
+        let alias = ssh_dash_core::generated_alias(&ip);
+        if self.hosts.iter().any(|h| h.alias == alias) {
+            self.notice = Some(format!("Alias {alias} esiste gia in ~/.ssh/config"));
+            cx.notify();
+            return;
+        }
+        let user = self.disc_user_input.read(cx).value().trim().to_string();
+        match append_host_to_config(&alias, &ip, &user) {
+            Ok(_) => {
+                self.notice = Some(format!(
+                    "Host {alias} ({ip}) aggiunto a ~/.ssh/config (backup salvato)"
+                ));
+                self.reload_hosts(cx);
+                self.start_scan(cx);
+            }
+            Err(error) => {
+                self.discovery_error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn discovered_row(&self, found: &DiscoveredHost, cx: &mut Context<Self>) -> impl IntoElement {
+        let ip = found.ip.clone();
+        let in_config = self.hosts.iter().any(|h| h.host_name == found.ip);
+        div()
+            .id(format!("disc-row-{}", found.ip))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(0x10131a))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().text_sm().truncate().child(found.ip.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .truncate()
+                            .child(found.banner.clone()),
+                    ),
+            )
+            .child(if in_config {
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("in config")
+                    .into_any_element()
+            } else {
+                div()
+                    .id(format!("disc-add-{}", found.ip))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(26.0))
+                    .px_3()
+                    .rounded_md()
+                    .bg(rgb(ACCENT))
+                    .text_color(rgb(0xffffff))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _event, _window, cx| {
+                        app.add_discovered_host_from(ip.clone(), cx);
+                    }))
+                    .child("Aggiungi")
+                    .into_any_element()
+            })
+    }
+
+    fn discovery_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("SCOPRI HOST"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(self.action_button(
+                                "disc-scan",
+                                "Scansiona rete locale",
+                                !self.discovery_loading,
+                                |app, cx| app.start_discovery_scan(cx),
+                                cx,
+                            ))
+                            .child(self.action_button(
+                                "disc-close",
+                                "Chiudi",
+                                true,
+                                |app, cx| app.close_discovery(cx),
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Utente remoto"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.disc_user_input)),
+                    ),
+            );
+
+        let status_text = if self.discovery_loading {
+            format!("scansione {} sulla porta 22 in corso…", self.disc_subnet)
+        } else if self.discovered.is_empty() {
+            "Nessuna scansione eseguita: premi Scansiona rete locale.".to_string()
+        } else {
+            format!(
+                "{} host SSH trovati in {}",
+                self.discovered.len(),
+                self.disc_subnet
+            )
+        };
+        card = card.child(div().text_xs().text_color(rgb(MUTED)).child(status_text));
+
+        if let Some(error) = &self.discovery_error {
+            card = card.child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(0x2a1416))
+                    .border_1()
+                    .border_color(rgb(0x5b2226))
+                    .text_xs()
+                    .text_color(rgb(0xf3a3a3))
+                    .child(error.clone()),
+            );
+        }
+
+        if !self.known_imports.is_empty() {
+            let known_rows: Vec<_> = self
+                .known_imports
+                .iter()
+                .map(|ip| {
+                    let found = DiscoveredHost {
+                        ip: ip.clone(),
+                        banner: "da known_hosts".to_string(),
+                    };
+                    self.discovered_row(&found, cx)
+                })
+                .collect();
+            card = card
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(MUTED))
+                        .child("IN known_hosts, NON IN CONFIG"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .overflow_hidden()
+                        .children(known_rows),
+                );
+        }
+
+        if !self.discovered.is_empty() {
+            let rows: Vec<_> = self
+                .discovered
+                .iter()
+                .map(|found| self.discovered_row(found, cx))
+                .collect();
+            card = card
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(MUTED))
+                        .child("TROVATI IN RETE"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .overflow_hidden()
+                        .children(rows),
+                );
+        }
+
+        card.child(
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child("Aggiungi scrive un blocco Host in ~/.ssh/config (con backup datato) e ricarica la lista."),
+        )
+    }
+
+    fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let notifications_on = self.persisted.notifications_on();
+        let refresh_secs = self.persisted.refresh_interval().as_secs();
+        let mut refresh_chips: Vec<_> = Vec::new();
+        for secs in [10u64, 20, 60] {
+            let active = refresh_secs == secs;
+            refresh_chips.push(
+                div()
+                    .id(format!("set-refresh-{secs}"))
+                    .flex()
+                    .items_center()
+                    .h(px(26.0))
+                    .px_2()
+                    .rounded_md()
+                    .bg(if active { rgb(ACCENT) } else { rgb(0x1f2430) })
+                    .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _event, _window, cx| {
+                        app.set_refresh_secs(secs, cx);
+                    }))
+                    .child(format!("{secs}s")),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child("IMPOSTAZIONI"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .child("Notifiche toast (host giu/su, soglie)"),
+                    )
+                    .child(
+                        div()
+                            .id("set-notif")
+                            .flex()
+                            .items_center()
+                            .h(px(26.0))
+                            .px_3()
+                            .rounded_md()
+                            .bg(if notifications_on {
+                                rgb(ACCENT)
+                            } else {
+                                rgb(0x1f2430)
+                            })
+                            .text_color(if notifications_on {
+                                rgb(0xffffff)
+                            } else {
+                                rgb(MUTED)
+                            })
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _event, _window, cx| {
+                                app.toggle_notifications(cx);
+                            }))
+                            .child(if notifications_on {
+                                "Attive"
+                            } else {
+                                "Silenziose"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().child("Intervallo scansione host"))
+                    .child(div().flex().gap_2().children(refresh_chips)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().child(format!(
+                        "Soglia disco: {:.0}%",
+                        self.persisted.disk_threshold()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(self.action_button(
+                                "set-disk-minus",
+                                "-",
+                                true,
+                                |app, cx| app.adjust_disk_threshold(-5, cx),
+                                cx,
+                            ))
+                            .child(self.action_button(
+                                "set-disk-plus",
+                                "+",
+                                true,
+                                |app, cx| app.adjust_disk_threshold(5, cx),
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().child(format!(
+                        "Soglia memoria: {:.0}%",
+                        self.persisted.memory_threshold()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(self.action_button(
+                                "set-mem-minus",
+                                "-",
+                                true,
+                                |app, cx| app.adjust_memory_threshold(-5, cx),
+                                cx,
+                            ))
+                            .child(self.action_button(
+                                "set-mem-plus",
+                                "+",
+                                true,
+                                |app, cx| app.adjust_memory_threshold(5, cx),
+                                cx,
+                            )),
+                    ),
+            )
+    }
+
+    fn online_count(&self) -> usize {
+        self.states
+            .iter()
+            .filter(|state| state.result.status.is_online())
+            .count()
+    }
+
+    fn last_refresh_text(&self) -> String {
+        match self.last_refresh {
+            Some(at) => {
+                let seconds = at.elapsed().as_secs();
+                if seconds < 3 {
+                    "adesso".to_string()
+                } else {
+                    format!("{seconds}s fa")
+                }
+            }
+            None => "mai".to_string(),
+        }
+    }
+
+    fn action_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+        action: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(28.0))
+            .px_3()
+            .rounded_md()
+            .bg(if enabled { rgb(ACCENT) } else { rgb(0x1f2430) })
+            .text_color(if enabled {
+                rgb(0xffffff)
+            } else {
+                rgb(0x5b6270)
+            })
+            .text_xs()
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _event, _window, cx| {
+                if enabled {
+                    action(app, cx);
+                }
+            }))
+            .child(label)
+    }
+
+    fn tab_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        tab: Tab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(if active { rgb(ACCENT) } else { rgb(PANEL) })
+            .border_1()
+            .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+            .on_click(cx.listener(move |app, _event, _window, cx| {
+                app.set_tab(tab, cx);
+            }))
+            .child(label)
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !event.keystroke.modifiers.control {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "b" => self.set_tab(
+                if self.tab == Tab::Files {
+                    Tab::Overview
+                } else {
+                    Tab::Files
+                },
+                cx,
+            ),
+            "r" => match self.tab {
+                Tab::Files => self.reload_files(cx),
+                Tab::Metrics => self.fetch_metrics_selected(cx),
+                _ => self.start_scan(cx),
+            },
+            _ => {}
+        }
+    }
+
+    fn info_row(&self, label: &'static str, value: String) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+            .child(div().text_xs().child(value))
+    }
+
+    fn host_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = &self.hosts[index];
+        let state = &self.states[index];
+        let status = state.result.status;
+        let selected = index == self.selected;
+
+        div()
+            .id(("host-row", index))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(if selected {
+                rgb(PANEL_SELECTED)
+            } else {
+                rgb(PANEL)
+            })
+            .hover(|style| style.bg(rgb(PANEL_HOVER)))
+            .on_click(cx.listener(move |app, _event, _window, cx| {
+                app.select_host(index);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(8.0))
+                    .h(px(8.0))
+                    .rounded_full()
+                    .bg(status_color(status)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(self.host_display(&host.alias)),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).truncate().child({
+                        let endpoint = host.endpoint();
+                        match self.persisted.custom_alias(&host.alias) {
+                            Some(_) => format!("{endpoint} · {}", host.alias),
+                            None => endpoint,
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(status_color(status))
+                    .child(state.latency_text()),
+            )
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows: Vec<_> = (0..self.hosts.len())
+            .map(|index| self.host_row(index, cx))
+            .collect();
+
+        div()
+            .w(px(300.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .flex_1()
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("verde online · giallo SSH/auth · rosso spento\nCtrl+B browser file · Ctrl+R ricarica"),
+            )
+    }
+
+    fn details(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(host) = self.hosts.get(self.selected) else {
+            return div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child("Nessun host trovato in ~/.ssh/config")
+                .into_any_element();
+        };
+        let state = &self.states[self.selected];
+        let status = state.result.status;
+        let color = status_color(status);
+
+        let pill = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_full()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(color)
+            .text_xs()
+            .text_color(color)
+            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+            .child(status.label());
+
+        let connection = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child("CONNESSIONE"),
+            )
+            .child(self.info_row(
+                "Utente",
+                host.user.clone().unwrap_or_else(|| "(default)".to_string()),
+            ))
+            .child(self.info_row("Porta", host.port.to_string()))
+            .child(
+                self.info_row(
+                    "Chiave",
+                    host.identity_file
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "(default)".to_string()),
+                ),
+            )
+            .child(self.info_row("Endpoint", host.endpoint()))
+            .child(
+                self.info_row(
+                    "MAC",
+                    self.persisted
+                        .mac_for(&host.alias)
+                        .map(format_mac)
+                        .unwrap_or_else(|| "-".to_string()),
+                ),
+            );
+
+        let measurement = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child("STATO"),
+            )
+            .child(self.info_row("Stato", status.label().to_string()))
+            .child({
+                let latency = state.latency_text();
+                let shown = if latency.trim().is_empty() {
+                    "—".to_string()
+                } else {
+                    latency
+                };
+                self.info_row("Latenza", shown)
+            })
+            .child(self.info_row("Ultimo controllo", state.checked_text()))
+            .child(self.latency_sparkline(state));
+
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.host_display(&host.alias)),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child({
+                                let target = host.ssh_target();
+                                match self.persisted.custom_alias(&host.alias) {
+                                    Some(_) => format!("{} · {}", host.alias, target),
+                                    None => target,
+                                }
+                            })),
+                    )
+                    .child(pill),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.tab_chip(
+                        "tab-overview",
+                        "Panoramica",
+                        self.tab == Tab::Overview,
+                        Tab::Overview,
+                        cx,
+                    ))
+                    .child(self.tab_chip(
+                        "tab-files",
+                        "Browser file",
+                        self.tab == Tab::Files,
+                        Tab::Files,
+                        cx,
+                    ))
+                    .child(self.tab_chip(
+                        "tab-terminal",
+                        "Terminale",
+                        self.tab == Tab::Terminal,
+                        Tab::Terminal,
+                        cx,
+                    ))
+                    .child(self.tab_chip(
+                        "tab-metrics",
+                        "Metriche",
+                        self.tab == Tab::Metrics,
+                        Tab::Metrics,
+                        cx,
+                    ))
+                    .child(self.tab_chip(
+                        "tab-keys",
+                        "Chiavi",
+                        self.tab == Tab::Keys,
+                        Tab::Keys,
+                        cx,
+                    ))
+                    .child(self.tab_chip(
+                        "tab-tunnels",
+                        "Tunnel",
+                        self.tab == Tab::Tunnels,
+                        Tab::Tunnels,
+                        cx,
+                    )),
+            );
+
+        match self.tab {
+            Tab::Files => {
+                column = column
+                    .child(self.compact_status_strip(host, state))
+                    .child(self.file_browser(cx));
+            }
+            Tab::Terminal => {
+                column = column
+                    .child(self.compact_status_strip(host, state))
+                    .child(self.terminal_view(cx));
+            }
+            Tab::Metrics => {
+                column = column
+                    .child(self.compact_status_strip(host, state))
+                    .child(self.metrics_view(cx));
+            }
+            Tab::Tunnels => {
+                column = column
+                    .child(self.compact_status_strip(host, state))
+                    .child(self.tunnels_view(cx));
+            }
+            Tab::Keys => {
+                column = column
+                    .child(self.compact_status_strip(host, state))
+                    .child(self.keys_view(cx));
+            }
+            Tab::Overview => {
+                column = column.child(connection).child(measurement);
+                if self.discovery_open {
+                    column = column.child(self.discovery_card(cx));
+                }
+                if let Some(detail) = &state.result.detail {
+                    column = column.child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(rgb(0x1f1a12))
+                            .border_1()
+                            .border_color(rgb(0x4a3a1a))
+                            .text_xs()
+                            .text_color(rgb(0xd6b26b))
+                            .child(detail.clone()),
+                    );
+                }
+
+                if self.rename_open {
+                    column = column.child(self.rename_card(cx));
+                }
+
+                column = column.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.action_button(
+                            "refresh",
+                            "Aggiorna",
+                            !self.scanning,
+                            |app, cx| app.start_scan(cx),
+                            cx,
+                        ))
+                        .child(self.action_button(
+                            "wake",
+                            "Wake on LAN",
+                            true,
+                            |app, cx| app.wake_selected(cx),
+                            cx,
+                        ))
+                        .child(self.action_button(
+                            "open-files",
+                            "Browser file",
+                            true,
+                            |app, cx| app.open_files_tab(cx),
+                            cx,
+                        ))
+                        .child(self.action_button(
+                            "open-discovery",
+                            "Scopri host",
+                            true,
+                            |app, cx| app.open_discovery(cx),
+                            cx,
+                        ))
+                        .child(self.rename_button(cx)),
+                );
+
+                column = column.child(self.settings_card(cx));
+
+                if let Some(notice) = &self.notice {
+                    column = column.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .child(notice.clone()),
+                    );
+                }
+            }
+        }
+
+        div()
+            .flex_1()
+            .h_full()
+            .overflow_y_scrollbar()
+            .p_5()
+            .child(column)
+            .into_any_element()
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("SSH Dash"),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{} host · {} online · aggiornato {}",
+                        self.hosts.len(),
+                        self.online_count(),
+                        self.last_refresh_text()
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(if self.scanning {
+                                "scansione in corso…"
+                            } else {
+                                ""
+                            }),
+                    )
+                    .child(self.action_button(
+                        "refresh-header",
+                        "Aggiorna",
+                        !self.scanning,
+                        |app, cx| app.start_scan(cx),
+                        cx,
+                    )),
+            )
+    }
+}
+
+impl Render for SshDashApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.maybe_save_window(window);
+        if self.term_lines.len() > 500 {
+            let excess = self.term_lines.len() - 500;
+            self.term_lines.drain(..excess);
+        }
+        let header = self.header(cx);
+        let sidebar = self.sidebar(cx);
+        let details = self.details(cx);
+
+        div()
+            .id("ssh-dash-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(sidebar)
+                    .child(details),
+            )
+    }
+}
