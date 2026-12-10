@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="SSH Dash logo" width="160"></p>
+<p align="center"><img src="assets/app-icon.png" alt="SSH Dash logo" width="160"></p>
 
 <h1 align="center">SSH Dash</h1>
 
@@ -16,11 +16,23 @@ Dashboard desktop nativa (Rust + GPUI Fast) per gli host SSH definiti in ~/.ssh/
 
 ## Cosa fa
 
-- Legge gli host da ~/.ssh/config (alias multipli, HostName, User, Port, IdentityFile).
-- Sonda ogni host in parallelo: TCP sulla porta SSH, verifica autenticazione con ssh -o BatchMode=yes (mai prompt password), ping per distinguere spento da SSH non attivo. All'avvio seleziona automaticamente il primo host online.
-- Lista host con stato colorato, latenza (con sparkline min/media/max sugli ultimi 60 campioni), MAC noto e dettaglio dell'ultimo errore. Refresh automatico ogni 20 secondi e manuale.
-- Wake-on-LAN: magic packet usando il MAC salvato in locale o letto dalla tabella ARP.
+- Elenca gli alias espliciti in ~/.ssh/config e risolve i profili con OpenSSH. Gli alias equivalenti condividono una riga e sono visibili in Panoramica. Porte, utenti, chiavi o proxy diversi generano profili distinti.
+- Controlla ogni profilo con OpenSSH in modalità batch. Per le connessioni dirette verifica anche la porta TCP e usa il ping quando SSH non risponde. All'avvio seleziona automaticamente il primo profilo online.
+- Lista host con stato colorato, riepilogo degli ultimi 60 controlli SSH per profilo (riusciti, falliti e latenza TCP min/media/max delle connessioni riuscite), MAC noto e dettaglio dell'ultimo errore. Refresh automatico ogni 20 secondi e manuale.
+- Accendi e collegati usa Wake-on-LAN e attende fino a 90 secondi che SSH risponda. La scheda da aprire è configurabile per ogni PC in Preferiti.
 - Notifiche Windows quando un host va giu o torna online, e quando disco (>=90%) o memoria (>=95%) superano la soglia (solo al primo attraversamento).
+
+## Confronto PC
+
+La scheda **Confronto PC** allinea gli ultimi 60 cicli di controllo di tutti gli host e usa la stessa scala di latenza TCP per ogni grafico. La fascia colorata sotto il grafico mostra gli esiti SSH, compresi i cicli senza dati. Seleziona un PC per aprire i suoi file, il terminale o le metriche dalle schede in alto.
+
+## Reti e gruppi
+
+Su Windows, SSH Dash riconosce il profilo della rete usata dalla route IPv4. Nella scheda **Reti**, sotto **Rete a cui sei collegato**, scegli **Imposta gruppo per questa rete**. Scrivi un nome (per esempio **Casa**) oppure scegli un gruppo esistente, poi premi **Salva rete attuale**. Il gruppo corrente passa in cima alla barra laterale. I PC delle altre reti risultano **Fuori rete**.
+
+In **PC e gruppi**, ogni riga mostra il nome del PC, il suo gruppo e il comando per spostarlo. Con **Sposta tutti** puoi assegnare insieme i PC senza gruppo. Usa **Nuovo gruppo per un’altra rete** per preparare **Azienda** anche da casa. Quando torni in azienda, seleziona il gruppo esistente in **Rete a cui sei collegato**. Le assegnazioni restano nello stato locale di SSH Dash.
+
+Da **Scopri host**, per gli indirizzi IPv4 rilevati nella sottorete corrente, il modulo propone il gruppo associato alla rete. Scegli utente e chiave e conferma con **Salva host**.
 
 ## Alias personalizzati
 
@@ -28,13 +40,21 @@ Con Rinomina puoi dare a ogni PC un nome tuo: viene mostrato ovunque, sempre aff
 
 ## Browser file SFTP
 
-Tab Browser file (Ctrl+B), tramite il client sftp di OpenSSH in modalita batch: navigazione cartelle, Anteprima testuale (max 64 KB), Scarica con dialog nativo, Carica file, Elimina con conferma (solo cartelle vuote per le directory).
+Tab Browser file (Ctrl+B), tramite il client sftp di OpenSSH in modalita batch: navigazione cartelle, Anteprima testuale dei primi 64 KB, Scarica con dialog nativo, Carica file ed Elimina con conferma. Un download interrotto lascia intatto l’eventuale file di destinazione.
+
+## Preferiti per PC
+
+Dal Browser file, **Salva cartella** aggiunge il percorso corrente alla scheda Preferiti del PC. Nella stessa scheda puoi salvare un comando con un nome, caricarlo nel terminale con **Prepara** e scegliere quale scheda aprire dopo il risveglio. Il comando parte quando lo esegui nel terminale.
 
 ## Scopri host
 
-Pulsante Scopri host in Panoramica (o --discover all'avvio): mostra gli host presenti in known_hosts ma non ancora in config e avvia una scansione della sottorete locale /24 sulla porta 22 con banner SSH. Aggiungi scrive un blocco Host in ~/.ssh/config (prima crea un backup datato config-backup-<timestamp> nella stessa cartella) con alias discovered-<ultimo ottetto> e utente remoto opzionale, poi ricarica la lista senza riavviare l'app.
+**Scopri host** avvia la ricerca dei servizi SSH sulla porta 22 nella sottorete IPv4 locale /24 e mostra anche gli indirizzi in known_hosts. Per controllare una porta diversa o un singolo dispositivo, inserisci l’indirizzo e usa **Cerca indirizzo**.
+
+Scegli **Configura** accanto al dispositivo, indica l’utente remoto e seleziona una chiave privata SSH dall’elenco o con **Sfoglia**. Puoi usare le impostazioni predefinite di OpenSSH. **Salva host** genera l’alias da indirizzo e porta, verifica il profilo, crea un backup del config esistente e ricarica la dashboard. La ricerca controlla il servizio SSH. La verifica della chiave host resta affidata a OpenSSH.
 
 ## Impostazioni
+
+Lo stato locale viene salvato con sostituzione atomica. Se il file è illeggibile, l’app prova la copia di backup e mostra il risultato del recupero.
 
 Card in fondo alla Panoramica, persistite in state.json: toggle notifiche toast, intervallo di scansione (10/20/60 s) e soglie di avviso disco/memoria (passi da 5%). Le notifiche di cambio stato host hanno un cooldown di 120 secondi per evitare raffiche in caso di flapping.
 
@@ -51,7 +71,7 @@ Tab Metriche: hostname remoto, sistema operativo, uptime umanizzato, carico CPU 
 
 ## Tunnel SSH
 
-Tab Tunnel: tunnel -L (locale) o -R (remoto) con ssh -N, ServerAlive e uscita anticipata se la porta e occupata. Le definizioni sono persistite in ~/.ssh-dash/state.json: al riavvio compaiono come salvate (non avviate) con Riavvia/Rimuovi. Lo stato dei processi viene rilevato a ogni ciclo di refresh.
+Tab Tunnel: tunnel -L (locale) o -R (remoto) con ssh -N e uscita anticipata se la porta è occupata. I tunnel usano il loopback (127.0.0.1) e mostrano lo stato dell’avvio e gli errori di OpenSSH. Le definizioni sono persistite in ~/.ssh-dash/state.json: al riavvio compaiono come salvate (non avviate) con Riavvia/Rimuovi. La chiusura dell’app termina i tunnel attivi gestiti da SSH Dash.
 
 ## Chiavi SSH
 
@@ -64,7 +84,7 @@ Tab Chiavi: elenca le coppie in ~/.ssh (tipo, commento, fingerprint SHA256, pres
 ## Scorciatoie e avvio
 
 - Ctrl+B: Panoramica / Browser file
-- Ctrl+R: ricarica stato host, cartella corrente o metriche a seconda della tab
+- Ctrl+R rilegge la configurazione SSH in Panoramica. Nelle schede Browser file e Metriche aggiorna la cartella corrente o i dati mostrati.
 
 ~~~powershell
 cargo run -p ssh-dash                          # dashboard
@@ -80,8 +100,16 @@ cargo run -p ssh-dash-core --example keys_smoke
 
 ## Struttura
 
+Il tema scuro usa i colori del brand kit. Inter veste la GUI e JetBrains Mono i dati tecnici e il terminale. Le famiglie sono incorporate nell'app e distribuite con le rispettive licenze SIL Open Font License in `assets/fonts/`.
+
 crates/core: parsing config SSH, probe, SFTP batch, esecuzione comandi/metriche, gestione chiavi, WOL, stato persistito (nessuna dipendenza GUI).
 crates/app: interfaccia GPUI (gpui-kit 0.13 con feature gpui-fast).
+
+## Aggiornamenti Windows
+
+SSH Dash per Windows x64 controlla le [release pubbliche su GitHub](https://github.com/daviidevvvv/ssh-dash/releases) all’avvio e periodicamente mentre è aperto. Puoi controllare anche con **Verifica aggiornamenti**. Quando esce una versione stabile più recente, **Aggiorna e riavvia** scarica l’EXE, ne controlla il SHA-256 pubblicato da GitHub e lo sostituisce dopo la chiusura dell’app.
+
+Per pubblicare, aggiorna la versione del workspace e crea il tag corrispondente `vX.Y.Z`. Il workflow Windows verifica il tag, esegue i test e pubblica `ssh-dash.exe` e `SHA256SUMS`. Distribuisci l’EXE in una cartella scrivibile dall’utente per consentire l’aggiornamento.
 
 ## Prossimi passi
 

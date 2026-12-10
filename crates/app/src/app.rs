@@ -1,39 +1,37 @@
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use gpui_kit::component::input::{Enter, Escape, Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
+#[cfg(not(windows))]
+use gpui_kit::component::TitleBar;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ssh_dash_core::{
     delete_remote, download_file, fetch_metrics, format_mac, generate_key, install_public_key,
-    join_remote, list_remote_dir, load_local_keys, load_ssh_config, load_state, mac_for_ip,
-    parent_remote, probe_host, read_remote_text, run_remote_command, save_state, ssh_shell_command,
-    upload_file, wake_on_lan, HostStatus, KeyInfo, PersistedState, ProbeResult, RemoteEntry,
-    RemoteListing, RemoteMetrics, SshHost, TunnelDef,
+    join_remote, list_remote_dir, load_local_keys, load_ssh_config, parent_remote, probe_host,
+    read_remote_text, run_remote_command, ssh_shell_command, upload_file, Favorite, HostStatus,
+    KeyInfo, PersistedState, ProbeResult, RemoteEntry, RemoteListing, RemoteMetrics, SshHost,
+    StateStore, TunnelDef, WakeDestination,
 };
 
-use ssh_dash_core::{
-    append_host_to_config, discover_ssh_hosts, known_host_entries, local_ipv4, ping_host,
-    subnet_base, DiscoveredHost,
-};
+use crate::brand::*;
+use crate::tunnel::{TunnelPoll, TunnelProcess, TunnelSide};
+use crate::wake::{wake_and_wait, WaitResult};
+
+mod comparison;
+mod discovery;
+mod favorites;
+mod history;
+mod networks;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod updates;
+
+use discovery::DiscoveryPanel;
+use history::ProbeHistory;
 
 const TCP_TIMEOUT: Duration = Duration::from_millis(2500);
-
-const BG: u32 = 0x0e1014;
-const PANEL: u32 = 0x14171d;
-const PANEL_HOVER: u32 = 0x1a1f29;
-const PANEL_SELECTED: u32 = 0x1b2230;
-const BORDER: u32 = 0x232833;
-const TEXT: u32 = 0xe6e9ef;
-const MUTED: u32 = 0x8a93a3;
-const ACCENT: u32 = 0x2563eb;
-const GREEN: u32 = 0x22c55e;
-const AMBER: u32 = 0xf59e0b;
-const YELLOW: u32 = 0xeab308;
-const RED: u32 = 0xef4444;
-const GRAY: u32 = 0x64748b;
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -48,9 +46,9 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 fn status_color(status: HostStatus) -> Rgba {
     match status {
-        HostStatus::Online => rgb(GREEN),
+        HostStatus::Online => rgb(ACCENT),
         HostStatus::AuthFailed => rgb(AMBER),
-        HostStatus::SshUnreachable => rgb(YELLOW),
+        HostStatus::SshUnreachable => rgb(AMBER),
         HostStatus::Offline => rgb(RED),
         HostStatus::Unknown => rgb(GRAY),
     }
@@ -84,7 +82,7 @@ fn format_size(size: u64) -> String {
 struct HostState {
     result: ProbeResult,
     checked_at: Option<Instant>,
-    latencies: std::collections::VecDeque<u128>,
+    history: ProbeHistory,
 }
 
 impl HostState {
@@ -92,7 +90,7 @@ impl HostState {
         Self {
             result: ProbeResult::pending(),
             checked_at: None,
-            latencies: std::collections::VecDeque::new(),
+            history: ProbeHistory::default(),
         }
     }
 
@@ -114,11 +112,23 @@ impl HostState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
+    Comparison,
+    Networks,
     Files,
     Terminal,
     Metrics,
+    Favorites,
     Tunnels,
     Keys,
+}
+
+fn wake_tab(destination: WakeDestination) -> Tab {
+    match destination {
+        WakeDestination::Overview => Tab::Overview,
+        WakeDestination::Files => Tab::Files,
+        WakeDestination::Terminal => Tab::Terminal,
+        WakeDestination::Metrics => Tab::Metrics,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,35 +145,13 @@ struct TermLine {
 }
 
 enum TermEvent {
-    Line(String),
+    Line(TermKind, String),
     Exited,
 }
 
 struct TermSession {
     child: tokio::process::Child,
     stdin_tx: tokio::sync::mpsc::UnboundedSender<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TunnelSide {
-    Local,
-    Remote,
-}
-
-impl TunnelSide {
-    fn label(self) -> &'static str {
-        match self {
-            TunnelSide::Local => "Locale (-L)",
-            TunnelSide::Remote => "Remoto (-R)",
-        }
-    }
-
-    fn flag(self) -> &'static str {
-        match self {
-            TunnelSide::Local => "-L",
-            TunnelSide::Remote => "-R",
-        }
-    }
 }
 
 struct TunnelEntry {
@@ -173,48 +161,38 @@ struct TunnelEntry {
     local_port: u16,
     remote_host: String,
     remote_port: u16,
-    child: Option<std::process::Child>,
-    status: String,
+    child: Option<TunnelProcess>,
+    status: TunnelStatus,
 }
 
-fn make_tunnel_child(
-    host: &SshHost,
-    side: TunnelSide,
-    local_port: u16,
-    remote_host: &str,
-    remote_port: u16,
-) -> Result<std::process::Child, String> {
-    let spec = format!("{local_port}:{remote_host}:{remote_port}");
-    let mut command = std::process::Command::new("ssh");
-    command
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-o")
-        .arg("ExitOnForwardFailure=yes")
-        .arg("-o")
-        .arg("ServerAliveInterval=30");
-    if let Some(identity) = &host.identity_file {
-        command
-            .arg("-o")
-            .arg("IdentitiesOnly=yes")
-            .arg("-i")
-            .arg(identity);
+#[derive(Debug, PartialEq, Eq)]
+enum TunnelStatus {
+    Saved,
+    Starting,
+    Active,
+    Stopped,
+    Failed(String),
+}
+
+impl TunnelStatus {
+    fn label(&self) -> String {
+        match self {
+            Self::Saved => "Salvato".into(),
+            Self::Starting => "Avvio in corso…".into(),
+            Self::Active => "Attivo".into(),
+            Self::Stopped => "Fermato".into(),
+            Self::Failed(error) => format!("Errore · {error}"),
+        }
     }
-    command
-        .arg("-N")
-        .arg(side.flag())
-        .arg(&spec)
-        .arg("-p")
-        .arg(host.port.to_string())
-        .arg(host.ssh_target())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    command.spawn().map_err(|error| error.to_string())
+
+    fn color(&self) -> Rgba {
+        rgb(match self {
+            Self::Active => ACCENT,
+            Self::Starting => AMBER,
+            Self::Failed(_) => ERROR_TEXT,
+            Self::Saved | Self::Stopped => MUTED,
+        })
+    }
 }
 
 fn show_toast(title: String, body: String) {
@@ -232,12 +210,31 @@ pub struct SshDashApp {
     states: Vec<HostState>,
     selected: usize,
     scanning: bool,
+    scan_generation: u64,
+    scan_cycle: u64,
+    logo: Arc<Image>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    update: crate::updater::Status,
+    hosts_loading: bool,
     last_refresh: Option<Instant>,
+    ssh_details_open: bool,
+    settings_open: bool,
     notice: Option<String>,
     auto_selected: bool,
     persisted: PersistedState,
+    state_saves: Option<tokio::sync::mpsc::UnboundedSender<PersistedState>>,
+    state_saved: Option<tokio::sync::oneshot::Receiver<()>>,
+    state_notice: Option<String>,
+    state_save_error: Option<String>,
+    _on_quit: Subscription,
+    wake_task: Option<tokio::task::AbortHandle>,
+    wake_generation: u64,
+    favorite_form_open: bool,
+    favorite_name_input: Entity<InputState>,
+    favorite_command_input: Entity<InputState>,
     rename_input: Entity<InputState>,
     rename_open: bool,
+    pending_rename: bool,
     term_input: Entity<InputState>,
     term_lines: Vec<TermLine>,
     term_busy: bool,
@@ -251,6 +248,7 @@ pub struct SshDashApp {
     tunnel_side: TunnelSide,
     tunnels: Vec<TunnelEntry>,
     next_tunnel_id: u64,
+    tunnel_polling: bool,
     metrics_data: Option<RemoteMetrics>,
     metrics_loading: bool,
     metrics_error: Option<String>,
@@ -264,13 +262,8 @@ pub struct SshDashApp {
     keys_generation: u64,
     selected_key: Option<usize>,
     key_name_input: Entity<InputState>,
-    discovery_open: bool,
-    discovery_loading: bool,
-    discovered: Vec<DiscoveredHost>,
-    known_imports: Vec<String>,
-    discovery_error: Option<String>,
-    disc_subnet: String,
-    disc_user_input: Entity<InputState>,
+    discovery: DiscoveryPanel,
+    network: networks::NetworkPanel,
     toast_cooldown: std::collections::HashMap<String, Instant>,
     tab: Tab,
     files_path: String,
@@ -278,6 +271,9 @@ pub struct SshDashApp {
     files_loading: bool,
     files_error: Option<String>,
     files_generation: u64,
+    files_write_pending: bool,
+    files_notice: Option<String>,
+    preview_generation: u64,
     selected_file: Option<usize>,
     preview_text: Option<String>,
     preview_name: Option<String>,
@@ -285,14 +281,67 @@ pub struct SshDashApp {
 }
 
 impl SshDashApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let hosts = load_ssh_config().unwrap_or_else(|error| {
-            log::warn!("impossibile leggere ~/.ssh/config: {error}");
-            Vec::new()
-        });
-        let states = hosts.iter().map(|_| HostState::waiting()).collect();
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        mut state_store: StateStore,
+        persisted: PersistedState,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
-        let persisted = load_state();
+        let state_notice = state_store.notice().map(str::to_string);
+        let (state_saves, mut saves) = tokio::sync::mpsc::unbounded_channel::<PersistedState>();
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let (done_tx, state_saved) = tokio::sync::oneshot::channel();
+        runtime().spawn_blocking(move || {
+            while let Some(mut state) = saves.blocking_recv() {
+                while let Ok(latest) = saves.try_recv() {
+                    state = latest;
+                }
+                let _ = result_tx.send(state_store.save(&state));
+            }
+            let _ = done_tx.send(());
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Some(result) = results.recv().await {
+                if this
+                    .update(cx, |app, cx| {
+                        let message = result.err().map(|error| {
+                            log::warn!("salvataggio impostazioni fallito: {error}");
+                            format!("Impostazioni non salvate: {error}")
+                        });
+                        if app.state_save_error != message {
+                            app.state_save_error = message;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let on_quit = cx.on_app_quit(|app, _| {
+            for tunnel in &mut app.tunnels {
+                tunnel.child.take();
+            }
+            app.cancel_wake();
+            app.state_saves.take();
+            let saved = app.state_saved.take();
+            async move {
+                if let Some(saved) = saved {
+                    let _ = saved.await;
+                }
+            }
+        });
+        let favorite_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Nome, es. Uptime"));
+        let favorite_command_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Comando, es. uptime"));
+        cx.observe(&favorite_name_input, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&favorite_command_input, |_, _, cx| cx.notify())
+            .detach();
         let rename_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Alias personalizzato (vuoto = nome originale)")
         });
@@ -310,8 +359,7 @@ impl SshDashApp {
         key_name_input.update(cx, |input, cx| {
             input.set_value("id_ed25519_ssh-dash", window, cx)
         });
-        let disc_user_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Utente SSH remoto (opzionale)"));
+        let discovery = DiscoveryPanel::new(window, cx);
         let restored_tunnels: Vec<TunnelEntry> = persisted
             .tunnels
             .iter()
@@ -328,22 +376,44 @@ impl SshDashApp {
                 remote_host: def.remote_host.clone(),
                 remote_port: def.remote_port,
                 child: None,
-                status: "salvata (non avviata)".to_string(),
+                status: TunnelStatus::Saved,
             })
             .collect();
         let next_tunnel_id = restored_tunnels.len() as u64 + 1;
         let mut app = Self {
             focus_handle: focus_handle.clone(),
-            hosts,
-            states,
+            hosts: Vec::new(),
+            states: Vec::new(),
             selected: 0,
             scanning: false,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            update: crate::updater::initial_status(),
+            scan_generation: 0,
+            scan_cycle: 0,
+            logo: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../../assets/logo.png").to_vec(),
+            )),
+            hosts_loading: false,
             last_refresh: None,
+            ssh_details_open: false,
+            settings_open: false,
             notice: None,
             auto_selected: false,
             persisted,
+            state_saves: Some(state_saves),
+            state_saved: Some(state_saved),
+            state_notice,
+            state_save_error: None,
+            _on_quit: on_quit,
+            wake_task: None,
+            wake_generation: 0,
+            favorite_form_open: false,
+            favorite_name_input,
+            favorite_command_input,
             rename_input,
             rename_open: false,
+            pending_rename: false,
             term_input,
             term_lines: Vec::new(),
             term_busy: false,
@@ -357,6 +427,7 @@ impl SshDashApp {
             tunnel_side: TunnelSide::Local,
             tunnels: restored_tunnels,
             next_tunnel_id,
+            tunnel_polling: false,
             metrics_data: None,
             metrics_loading: false,
             metrics_error: None,
@@ -370,13 +441,8 @@ impl SshDashApp {
             keys_generation: 0,
             selected_key: None,
             key_name_input,
-            discovery_open: false,
-            discovery_loading: false,
-            discovered: Vec::new(),
-            known_imports: Vec::new(),
-            discovery_error: None,
-            disc_subnet: String::new(),
-            disc_user_input,
+            discovery,
+            network: networks::NetworkPanel::new(window, cx),
             toast_cooldown: std::collections::HashMap::new(),
             tab: Tab::Overview,
             files_path: String::new(),
@@ -384,30 +450,48 @@ impl SshDashApp {
             files_loading: false,
             files_error: None,
             files_generation: 0,
+            files_write_pending: false,
+            files_notice: None,
+            preview_generation: 0,
             selected_file: None,
             preview_text: None,
             preview_name: None,
             confirm_delete: false,
         };
         focus_handle.focus(window, cx);
-        app.start_scan(cx);
+        app.reload_hosts(cx);
+        app.start_network_watch(cx);
         app.start_auto_refresh(cx);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        app.start_update_checks(cx);
         app
     }
 
     fn start_scan(&mut self, cx: &mut Context<Self>) {
-        if self.scanning || self.hosts.is_empty() {
+        if !self.network.checked || self.hosts_loading || self.scanning {
+            return;
+        }
+        let hosts: Vec<_> = self
+            .hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, host)| self.host_in_scope(host))
+            .map(|(index, host)| (index, host.clone()))
+            .collect();
+        if hosts.is_empty() {
             return;
         }
         self.scanning = true;
+        self.scan_cycle += 1;
+        let cycle = self.scan_cycle;
         cx.notify();
 
-        let hosts = self.hosts.clone();
+        let generation = self.scan_generation;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(usize, ProbeResult)>();
 
         runtime().spawn(async move {
             let mut tasks = Vec::with_capacity(hosts.len());
-            for (index, host) in hosts.into_iter().enumerate() {
+            for (index, host) in hosts {
                 let sender = sender.clone();
                 tasks.push(tokio::spawn(async move {
                     let result = probe_host(&host, TCP_TIMEOUT).await;
@@ -423,6 +507,9 @@ impl SshDashApp {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             while let Some((index, result)) = receiver.recv().await {
                 let updated = this.update(cx, |app, cx| {
+                    if app.scan_generation != generation {
+                        return;
+                    }
                     let Some(host) = app.hosts.get(index).cloned() else {
                         cx.notify();
                         return;
@@ -430,23 +517,17 @@ impl SshDashApp {
                     let previous = app.states.get(index).map(|state| state.result.status);
                     let new_status = result.status;
                     let result_detail = result.detail.clone();
-                    let result_latency = result.latency_ms;
                     let result_mac = result.mac;
                     if let Some(state) = app.states.get_mut(index) {
+                        state
+                            .history
+                            .record(cycle, result.status, result.latency_ms);
                         state.result = result;
                         state.checked_at = Some(Instant::now());
-                        if let Some(latency) = result_latency {
-                            state.latencies.push_back(latency);
-                            while state.latencies.len() > 60 {
-                                state.latencies.pop_front();
-                            }
-                        }
                     }
                     if let Some(mac) = result_mac {
                         if app.persisted.set_mac(&host.alias, mac) {
-                            if let Err(error) = save_state(&app.persisted) {
-                                log::warn!("salvataggio MAC per {} fallito: {error}", host.alias);
-                            }
+                            app.persist_settings();
                         }
                     }
                     if let Some(previous_status) = previous {
@@ -466,23 +547,21 @@ impl SshDashApp {
                 }
             }
             let _ = this.update(cx, |app, cx| {
+                if app.scan_generation != generation {
+                    return;
+                }
                 app.scanning = false;
                 app.last_refresh = Some(Instant::now());
                 if !app.auto_selected {
                     app.auto_selected = true;
+                    let startup_tab = app.tab;
                     if let Some(index) = app.states.iter().position(|s| s.result.status.is_online())
                     {
-                        let was_tab = app.tab;
-                        app.select_host(index);
-                        if was_tab != Tab::Overview {
-                            app.tab = was_tab;
-                            match was_tab {
-                                Tab::Files => app.load_files(String::new(), cx),
-                                Tab::Metrics => app.fetch_metrics_selected(cx),
-                                _ => {}
-                            }
+                        if index != app.selected {
+                            app.select_host(index);
                         }
                     }
+                    app.set_tab(startup_tab, cx);
                 }
                 if app.pending_session {
                     app.pending_session = false;
@@ -512,7 +591,6 @@ impl SshDashApp {
             if this
                 .update(cx, |app, cx| {
                     app.start_scan(cx);
-                    app.poll_tunnels(cx);
                 })
                 .is_err()
             {
@@ -523,49 +601,100 @@ impl SshDashApp {
     }
 
     fn wake_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(host) = self.hosts.get(self.selected).cloned() else {
+        let Some(host) = self.selected_connection().filter(SshHost::is_direct) else {
             return;
         };
-        self.notice = Some(format!("Cerco il MAC di {}…", host.host_name));
+        if self.wake_task.is_some() {
+            return;
+        }
+        let cached_mac = self
+            .persisted
+            .profile_mac(&host.alias, host.alternate_aliases());
+        let destination = self.wake_destination(&host);
+        let name = self.host_display(&host.alias);
+        let generation = self.wake_generation;
+        self.notice = Some(format!("In attesa di SSH su {name}…"));
+        let target = host.clone();
+        let task = runtime().spawn(async move { wake_and_wait(&target, cached_mac).await });
+        self.wake_task = Some(task.abort_handle());
         cx.notify();
-
-        let cached_mac = self.persisted.mac_for(&host.alias);
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let found_mac = match cached_mac {
-                Some(mac) => Some(mac),
-                None => {
-                    let _ = ping_host(&host.host_name).await;
-                    mac_for_ip(&host.host_name).await
-                }
-            };
-            let message = match found_mac {
-                Some(mac) => match wake_on_lan(mac, std::net::Ipv4Addr::BROADCAST).await {
-                    Ok(()) => format!("Magic packet inviato a {} ({})", host.alias, format_mac(mac)),
-                    Err(error) => format!("Errore durante l'invio del magic packet: {error}"),
-                },
-                None => format!(
-                    "MAC non trovato per {}: serve una voce ARP recente (host acceso almeno una volta o ping recente)",
-                    host.host_name
-                ),
-            };
-            if let Some(mac) = found_mac {
-                let _ = this.update(cx, |app, _cx| {
-                    if app.persisted.set_mac(&host.alias, mac) {
-                        let _ = save_state(&app.persisted);
-                    }
-                });
-            }
+            let result = task.await.map_err(|error| error.to_string()).and_then(|result| result);
             let _ = this.update(cx, |app, cx| {
-                app.notice = Some(message);
+                if app.wake_generation != generation {
+                    return;
+                }
+                app.wake_task = None;
+                if !app.hosts.get(app.selected).is_some_and(|current| current.same_profile(&host)) {
+                    return;
+                }
+                match result {
+                    Ok(result) => {
+                        let (probe, message, connect) = match result.status {
+                            WaitResult::Connected(probe) => (probe, format!("{name} è online"), true),
+                            WaitResult::AuthFailed(probe) => (probe, format!("{name} risponde, ma l’autenticazione SSH è fallita"), false),
+                            WaitResult::TimedOut(probe) => (probe, format!("Wake-on-LAN inviato. SSH su {name} non è disponibile dopo 90 secondi"), false),
+                        };
+                        if let Some(mac) = probe.mac.or(result.mac) {
+                            if app.persisted.set_mac(&host.alias, mac) {
+                                app.persist_settings();
+                            }
+                        }
+                        let detail = probe.detail.clone();
+                        if let Some(state) = app.states.get_mut(app.selected) {
+                            state.result = probe;
+                            state.checked_at = Some(Instant::now());
+                        }
+                        app.notice = Some(if let Some(detail) = detail {
+                            format!("{message} · {detail}")
+                        } else {
+                            message
+                        });
+                        if connect {
+                            app.set_tab(wake_tab(destination), cx);
+                        }
+                    }
+                    Err(error) => app.notice = Some(error),
+                }
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
+    }
+
+    fn cancel_wake(&mut self) {
+        if let Some(task) = self.wake_task.take() {
+            self.wake_generation += 1;
+            task.abort();
+            self.notice = None;
+        }
+    }
+
+    fn wake_destination(&self, host: &SshHost) -> WakeDestination {
+        self.persisted
+            .host_preferences(&host.alias, host.alternate_aliases())
+            .map(|preferences| preferences.wake_destination)
+            .unwrap_or_default()
+    }
+
+    fn set_wake_destination(&mut self, destination: WakeDestination, cx: &mut Context<Self>) {
+        let Some(host) = self.selected_connection() else {
+            return;
+        };
+        self.persisted
+            .edit_host_preferences(&host.alias, host.alternate_aliases())
+            .wake_destination = destination;
+        self.persist_settings();
+        cx.notify();
     }
 
     fn select_host(&mut self, index: usize) {
+        self.cancel_wake();
+        self.favorite_form_open = false;
         self.selected = index;
-        self.tab = Tab::Overview;
+        self.ssh_details_open = false;
+        if !matches!(self.tab, Tab::Comparison | Tab::Networks) {
+            self.tab = Tab::Overview;
+        }
         self.rename_open = false;
         self.term_session_generation += 1;
         if let Some(mut session) = self.term_session.take() {
@@ -580,6 +709,7 @@ impl SshDashApp {
         self.metrics_error = None;
         self.files_generation += 1;
         self.files_path.clear();
+        self.files_notice = None;
         self.files_entries.clear();
         self.files_loading = false;
         self.files_error = None;
@@ -628,14 +758,17 @@ impl SshDashApp {
         match name {
             "terminal" => self.set_tab(Tab::Terminal, cx),
             "metrics" => self.set_tab(Tab::Metrics, cx),
+            "comparison" => self.set_tab(Tab::Comparison, cx),
+            "networks" => self.set_tab(Tab::Networks, cx),
             "tunnels" => self.set_tab(Tab::Tunnels, cx),
             "keys" => self.set_tab(Tab::Keys, cx),
+            "favorites" => self.set_tab(Tab::Favorites, cx),
             _ => self.open_files_tab(cx),
         }
     }
 
-    pub fn start_rename_at_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_rename(window, cx);
+    pub fn start_rename_at_startup(&mut self) {
+        self.pending_rename = true;
     }
 
     fn reload_files(&mut self, cx: &mut Context<Self>) {
@@ -654,11 +787,14 @@ impl SshDashApp {
     }
 
     fn load_files(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(host) = self.hosts.get(self.selected).cloned() else {
+        let Some(host) = self.selected_connection() else {
             return;
         };
         self.files_generation += 1;
         let generation = self.files_generation;
+        if self.files_write_pending {
+            self.files_notice = None;
+        }
         self.files_loading = true;
         self.files_error = None;
         self.confirm_delete = false;
@@ -705,6 +841,7 @@ impl SshDashApp {
             self.load_files(entry.path, cx);
         } else {
             self.selected_file = Some(index);
+            self.preview_generation += 1;
             self.preview_text = None;
             self.preview_name = None;
             self.confirm_delete = false;
@@ -723,10 +860,10 @@ impl SshDashApp {
     }
 
     fn download_selected(&mut self, cx: &mut Context<Self>) {
-        let (Some(entry), Some(host)) = (
-            self.selected_entry(),
-            self.hosts.get(self.selected).cloned(),
-        ) else {
+        if self.files_loading {
+            return;
+        }
+        let (Some(entry), Some(host)) = (self.selected_entry(), self.selected_connection()) else {
             return;
         };
         let Some(dest) = rfd::FileDialog::new()
@@ -735,43 +872,40 @@ impl SshDashApp {
         else {
             return;
         };
-        self.notice = Some(format!("Download di {} in corso…", entry.name));
+        let generation = self.files_generation;
+        self.files_error = None;
+        self.files_notice = Some(format!("Download di {} in corso…", entry.name));
         cx.notify();
-
-        let (sender, mut receiver) =
-            tokio::sync::mpsc::unbounded_channel::<Result<PathBuf, String>>();
-        runtime().spawn(async move {
-            let result = download_file(&host, &entry.path, &dest)
+        let task = runtime().spawn(async move {
+            download_file(&host, &entry.path, &dest)
                 .await
-                .map(|()| dest.clone());
-            let _ = sender.send(result);
+                .map(|()| dest)
         });
-
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            if let Some(result) = receiver.recv().await {
-                let _ = this.update(cx, |app, cx| {
-                    match result {
-                        Ok(path) => {
-                            app.notice = Some(format!("Scaricato in {}", path.display()));
-                        }
-                        Err(error) => {
-                            app.files_error = Some(format!("Download fallito: {error}"));
-                        }
-                    }
-                    cx.notify();
-                });
-            }
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = this.update(cx, |app, cx| {
+                if app.files_generation != generation {
+                    return;
+                }
+                app.files_notice = None;
+                match result {
+                    Ok(path) => app.files_notice = Some(format!("Scaricato in {}", path.display())),
+                    Err(error) => app.files_error = Some(format!("Download fallito: {error}")),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
     fn upload_selected(&mut self, cx: &mut Context<Self>) {
-        if self.files_path.is_empty() {
-            self.files_error = Some("Apri prima una cartella remota".to_string());
-            cx.notify();
+        if self.files_loading || self.files_write_pending || self.files_path.is_empty() {
             return;
         }
-        let Some(host) = self.hosts.get(self.selected).cloned() else {
+        let Some(host) = self.selected_connection() else {
             return;
         };
         let Some(local) = rfd::FileDialog::new().pick_file() else {
@@ -779,120 +913,112 @@ impl SshDashApp {
         };
         let Some(file_name) = local
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
         else {
-            self.files_error = Some("Nome file locale non valido".to_string());
+            self.files_error = Some("Nome file locale non valido".into());
             cx.notify();
             return;
         };
         let remote = join_remote(&self.files_path, &file_name);
-        let current = self.files_path.clone();
-        self.notice = Some(format!("Caricamento di {file_name} in corso…"));
-        cx.notify();
+        let task = runtime().spawn(async move { upload_file(&host, &local, &remote).await });
+        self.complete_file_mutation(task, format!("Caricato {file_name}"), "Caricamento", cx);
+    }
 
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
-        runtime().spawn(async move {
-            let result = upload_file(&host, &local, &remote).await;
-            let _ = sender.send(result);
-        });
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            if let Some(result) = receiver.recv().await {
-                let _ = this.update(cx, |app, cx| match result {
-                    Ok(()) => {
-                        app.notice = Some(format!("Caricato {file_name}"));
-                        app.load_files(current, cx);
-                    }
-                    Err(error) => {
-                        app.files_error = Some(format!("Caricamento fallito: {error}"));
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
+    fn request_file_delete(&mut self, cx: &mut Context<Self>) {
+        if !self.files_loading && !self.files_write_pending && self.selected_entry().is_some() {
+            self.confirm_delete = true;
+            cx.notify();
+        }
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        if !self.confirm_delete {
-            self.confirm_delete = true;
-            cx.notify();
+        if !self.confirm_delete || self.files_loading || self.files_write_pending {
             return;
         }
-        let (Some(entry), Some(host)) = (
-            self.selected_entry(),
-            self.hosts.get(self.selected).cloned(),
-        ) else {
+        let (Some(entry), Some(host)) = (self.selected_entry(), self.selected_connection()) else {
             return;
         };
-        let current = self.files_path.clone();
-        self.notice = Some(format!("Eliminazione di {} in corso…", entry.name));
+        self.confirm_delete = false;
+        let message = format!("Eliminato {}", entry.name);
+        let task =
+            runtime().spawn(async move { delete_remote(&host, &entry.path, entry.is_dir).await });
+        self.complete_file_mutation(task, message, "Eliminazione", cx);
+    }
+
+    fn complete_file_mutation(
+        &mut self,
+        task: tokio::task::JoinHandle<Result<(), String>>,
+        success: String,
+        operation: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.files_generation;
+        self.files_write_pending = true;
+        self.files_error = None;
+        self.files_notice = Some(format!("{operation} in corso…"));
         cx.notify();
-
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
-        runtime().spawn(async move {
-            let result = delete_remote(&host, &entry.path, entry.is_dir).await;
-            let _ = sender.send(result);
-        });
-
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            if let Some(result) = receiver.recv().await {
-                let _ = this.update(cx, |app, cx| match result {
-                    Ok(()) => {
-                        app.notice = Some(format!("Eliminato {}", entry.name));
-                        app.selected_file = None;
-                        app.preview_text = None;
-                        app.preview_name = None;
-                        app.confirm_delete = false;
-                        app.load_files(current, cx);
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = this.update(cx, |app, cx| {
+                app.files_write_pending = false;
+                if app.files_generation == generation {
+                    app.files_notice = None;
+                    match result {
+                        Ok(()) => {
+                            app.files_notice = Some(success);
+                            app.load_files(app.files_path.clone(), cx);
+                        }
+                        Err(error) => {
+                            app.files_error = Some(format!("{operation} non riuscita: {error}"))
+                        }
                     }
-                    Err(error) => {
-                        app.confirm_delete = false;
-                        app.files_error = Some(format!("Eliminazione fallita: {error}"));
-                        cx.notify();
-                    }
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
     fn preview_selected(&mut self, cx: &mut Context<Self>) {
-        let (Some(entry), Some(host)) = (
-            self.selected_entry(),
-            self.hosts.get(self.selected).cloned(),
-        ) else {
+        if self.files_loading {
+            return;
+        }
+        let (Some(entry), Some(host)) = (self.selected_entry(), self.selected_connection()) else {
             return;
         };
         if entry.is_dir {
             return;
         }
-        let generation = self.files_generation;
-        let (sender, mut receiver) =
-            tokio::sync::mpsc::unbounded_channel::<Result<String, String>>();
-        runtime().spawn(async move {
-            let result = read_remote_text(&host, &entry.path, 65536).await;
-            let _ = sender.send(result);
-        });
-
+        self.preview_generation += 1;
+        let request = (self.files_generation, self.preview_generation);
+        let title = entry.name;
+        self.files_error = None;
+        let task =
+            runtime().spawn(async move { read_remote_text(&host, &entry.path, 65536).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            if let Some(result) = receiver.recv().await {
-                let _ = this.update(cx, |app, cx| {
-                    if app.files_generation != generation {
-                        return;
+            let result = task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            let _ = this.update(cx, |app, cx| {
+                if (app.files_generation, app.preview_generation) != request {
+                    return;
+                }
+                match result {
+                    Ok(text) => {
+                        app.preview_name = Some(title);
+                        app.preview_text = Some(text);
                     }
-                    match result {
-                        Ok(text) => {
-                            app.preview_name = Some(entry.name.clone());
-                            app.preview_text = Some(text);
-                        }
-                        Err(error) => {
-                            app.files_error = Some(format!("Anteprima non disponibile: {error}"));
-                        }
+                    Err(error) => {
+                        app.files_error = Some(format!("Anteprima non disponibile: {error}"))
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -913,7 +1039,7 @@ impl SshDashApp {
             .bg(if selected {
                 rgb(PANEL_SELECTED)
             } else {
-                rgb(0x10131a)
+                rgb(BG)
             })
             .hover(|style| style.bg(rgb(PANEL_HOVER)))
             .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -924,11 +1050,7 @@ impl SshDashApp {
                     .w(px(76.0))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if entry.is_dir {
-                        rgb(0x60a5fa)
-                    } else {
-                        rgb(MUTED)
-                    })
+                    .text_color(if entry.is_dir { rgb(INFO) } else { rgb(MUTED) })
                     .child(if entry.is_dir { "CARTELLA" } else { "FILE" }),
             )
             .child(
@@ -965,7 +1087,7 @@ impl SshDashApp {
             .gap_2()
             .p_3()
             .rounded_lg()
-            .bg(rgb(0x171b24))
+            .bg(rgb(PANEL_SELECTED))
             .border_1()
             .border_color(rgb(BORDER))
             .child(
@@ -993,29 +1115,29 @@ impl SshDashApp {
                     .child(self.action_button(
                         "file-preview",
                         "Anteprima",
-                        true,
+                        !self.files_loading,
                         |app, cx| app.preview_selected(cx),
                         cx,
                     ))
                     .child(self.action_button(
                         "file-download",
                         "Scarica…",
-                        true,
+                        !self.files_loading,
                         |app, cx| app.download_selected(cx),
                         cx,
                     ))
                     .child(self.action_button(
                         "file-delete",
                         "Elimina",
-                        true,
-                        |app, cx| app.delete_selected(cx),
+                        !self.files_loading && !self.files_write_pending && !self.confirm_delete,
+                        |app, cx| app.request_file_delete(cx),
                         cx,
                     )),
             );
 
         if self.confirm_delete {
             card = card
-                .child(div().text_xs().text_color(rgb(0xf3a3a3)).child(format!(
+                .child(div().text_xs().text_color(rgb(ERROR_TEXT)).child(format!(
                     "Eliminare {} dal PC remoto? Azione irreversibile.",
                     entry.name
                 )))
@@ -1050,7 +1172,15 @@ impl SshDashApp {
         };
         let parent = parent_remote(&self.files_path);
         let can_up = !self.files_path.is_empty() && parent != self.files_path;
-        let can_upload = !self.files_path.is_empty() && !self.files_loading;
+        let can_favorite = !self.files_path.is_empty()
+            && !self.files_loading
+            && self.hosts.get(self.selected).is_some_and(|host| {
+                !self.favorites_for(host).contains(&Favorite::Folder {
+                    path: self.files_path.clone(),
+                })
+            });
+        let can_upload =
+            !self.files_path.is_empty() && !self.files_loading && !self.files_write_pending;
         let rows: Vec<_> = (0..self.files_entries.len())
             .map(|index| self.remote_entry_row(index, cx))
             .collect();
@@ -1108,6 +1238,13 @@ impl SshDashApp {
                                 cx,
                             ))
                             .child(self.action_button(
+                                "files-favorite",
+                                "Salva cartella",
+                                can_favorite,
+                                |app, cx| app.favorite_current_folder(cx),
+                                cx,
+                            ))
+                            .child(self.action_button(
                                 "files-upload",
                                 "Carica file…",
                                 can_upload,
@@ -1127,16 +1264,19 @@ impl SshDashApp {
                     }),
             );
 
+        if let Some(notice) = &self.files_notice {
+            card = card.child(div().text_xs().text_color(rgb(INFO)).child(notice.clone()));
+        }
         if let Some(error) = &self.files_error {
             card = card.child(
                 div()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0x2a1416))
+                    .bg(rgb(ERROR_SURFACE))
                     .border_1()
-                    .border_color(rgb(0x5b2226))
+                    .border_color(rgb(ERROR_BORDER))
                     .text_xs()
-                    .text_color(rgb(0xf3a3a3))
+                    .text_color(rgb(ERROR_TEXT))
                     .child(error.clone()),
             );
         }
@@ -1176,7 +1316,7 @@ impl SshDashApp {
                     .gap_2()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0x10131a))
+                    .bg(rgb(BG))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .child(
@@ -1186,7 +1326,7 @@ impl SshDashApp {
                             .text_color(rgb(MUTED))
                             .child(format!("ANTEPRIMA — {name}")),
                     )
-                    .child(div().text_xs().child(text.clone())),
+                    .child(div().text_xs().font_family(MONO_FONT).child(text.clone())),
             );
         }
 
@@ -1194,7 +1334,23 @@ impl SshDashApp {
     }
 
     fn host_display(&self, original: &str) -> String {
-        self.persisted.display_alias(original)
+        self.hosts
+            .iter()
+            .find(|host| host.has_alias(original))
+            .map(|host| self.profile_name(host).unwrap_or(&host.alias).to_string())
+            .unwrap_or_else(|| self.persisted.display_alias(original))
+    }
+
+    fn profile_name(&self, host: &SshHost) -> Option<&str> {
+        self.persisted
+            .profile_alias(&host.alias, host.alternate_aliases())
+    }
+
+    fn selected_connection(&self) -> Option<SshHost> {
+        self.hosts
+            .get(self.selected)
+            .filter(|host| host.config_error.is_none() && self.host_in_scope(host))
+            .cloned()
     }
 
     fn toast_host_down(&mut self, original: &str, status: HostStatus, detail: Option<String>) {
@@ -1238,9 +1394,7 @@ impl SshDashApp {
         );
         if size.0 >= 320 && size.1 >= 240 && self.persisted.window_size != Some(size) {
             self.persisted.window_size = Some(size);
-            if let Err(error) = save_state(&self.persisted) {
-                log::warn!("salvataggio dimensione finestra fallito: {error}");
-            }
+            self.persist_settings();
         }
     }
 
@@ -1248,11 +1402,7 @@ impl SshDashApp {
         let Some(host) = self.hosts.get(self.selected).cloned() else {
             return;
         };
-        let current = self
-            .persisted
-            .custom_alias(&host.alias)
-            .unwrap_or("")
-            .to_string();
+        let current = self.profile_name(&host).unwrap_or("").to_string();
         self.rename_input
             .update(cx, |input, cx| input.set_value(current, window, cx));
         self.rename_open = true;
@@ -1267,20 +1417,14 @@ impl SshDashApp {
             return;
         };
         let value = self.rename_input.read(cx).value().trim().to_string();
-        self.persisted.set_alias(&host.alias, Some(&value));
-        match save_state(&self.persisted) {
-            Ok(()) => {
-                self.notice = Some(if value.is_empty() {
-                    format!("Alias rimosso: vale di nuovo {}", host.alias)
-                } else {
-                    format!("Alias impostato: {value} (era {})", host.alias)
-                });
-            }
-            Err(error) => {
-                log::warn!("salvataggio alias fallito: {error}");
-                self.notice = Some(format!("Alias salvato in memoria, errore disco: {error}"));
-            }
-        }
+        self.persisted
+            .set_profile_alias(&host.alias, host.alternate_aliases(), &value);
+        self.persist_settings();
+        self.notice = Some(if value.is_empty() {
+            format!("Alias rimosso: vale di nuovo {}", host.alias)
+        } else {
+            format!("Alias impostato: {value} (era {})", host.alias)
+        });
         self.rename_open = false;
         cx.notify();
     }
@@ -1395,7 +1539,7 @@ impl SshDashApp {
         if self.term_busy {
             return;
         }
-        let Some(host) = self.hosts.get(self.selected).cloned() else {
+        let Some(host) = self.selected_connection() else {
             return;
         };
         self.term_generation += 1;
@@ -1484,12 +1628,13 @@ impl SshDashApp {
                     .h(px(24.0))
                     .px_2()
                     .rounded_md()
-                    .bg(rgb(0x1f2430))
+                    .bg(rgb(PANEL_SELECTED))
                     .text_xs()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _event, _window, cx| {
                         app.run_terminal_command(command.to_string(), cx);
                     }))
+                    .font_family(MONO_FONT)
                     .child(*label)
             })
             .collect();
@@ -1503,7 +1648,7 @@ impl SshDashApp {
                 div()
                     .text_xs()
                     .text_color(if session_active {
-                        rgb(GREEN)
+                        rgb(ACCENT)
                     } else {
                         rgb(MUTED)
                     })
@@ -1553,7 +1698,7 @@ impl SshDashApp {
                             .text_color(rgb(MUTED))
                             .child("TERMINALE"),
                     )
-                    .child(div().text_sm().child(host_label)),
+                    .child(div().text_sm().font_family(MONO_FONT).child(host_label)),
             )
             .child(div().flex().gap_2().children(chips))
             .child(session_controls);
@@ -1568,9 +1713,9 @@ impl SshDashApp {
                 .iter()
                 .map(|line| {
                     let (prefix, color) = match line.kind {
-                        TermKind::Command => (">", rgb(0x93c5fd)),
-                        TermKind::Output => ("", rgb(TEXT)),
-                        TermKind::Error => ("!", rgb(0xf3a3a3)),
+                        TermKind::Command => (">", rgb(ACCENT)),
+                        TermKind::Output => ("", rgb(TERMINAL_TEXT)),
+                        TermKind::Error => ("!", rgb(ERROR_TEXT)),
                     };
                     let text = if prefix.is_empty() {
                         line.text.clone()
@@ -1580,7 +1725,7 @@ impl SshDashApp {
                     div().w_full().overflow_hidden().child(
                         div()
                             .text_xs()
-                            .font_family("Consolas")
+                            .font_family(MONO_FONT)
                             .text_color(color)
                             .child(text),
                     )
@@ -1591,6 +1736,9 @@ impl SshDashApp {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(BG))
                     .overflow_hidden()
                     .children(lines),
             );
@@ -1600,7 +1748,7 @@ impl SshDashApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
+                    .text_color(rgb(INFO))
                     .child("esecuzione in corso…"),
             );
         }
@@ -1617,7 +1765,11 @@ impl SshDashApp {
                         .on_action(cx.listener(|app, _action: &Enter, window, cx| {
                             app.run_terminal(window, cx);
                         }))
-                        .child(Input::new(&self.term_input)),
+                        .child(
+                            Input::new(&self.term_input)
+                                .font_family(MONO_FONT)
+                                .bg(rgb(BG)),
+                        ),
                 )
                 .child(
                     div()
@@ -1629,7 +1781,7 @@ impl SshDashApp {
                         .px_3()
                         .rounded_md()
                         .bg(rgb(ACCENT))
-                        .text_color(rgb(0xffffff))
+                        .text_color(rgb(BG))
                         .text_xs()
                         .cursor_pointer()
                         .on_click(cx.listener(|app, _event, window, cx| {
@@ -1644,7 +1796,7 @@ impl SshDashApp {
         if self.metrics_loading {
             return;
         }
-        let Some(host) = self.hosts.get(self.selected).cloned() else {
+        let Some(host) = self.selected_connection() else {
             return;
         };
         self.metrics_generation += 1;
@@ -1740,11 +1892,11 @@ impl SshDashApp {
                         .mt_1()
                         .p_2()
                         .rounded_md()
-                        .bg(rgb(0x2a1a08))
+                        .bg(rgb(WARNING_SURFACE))
                         .border_1()
-                        .border_color(rgb(0x5b4014))
+                        .border_color(rgb(WARNING_BORDER))
                         .text_xs()
-                        .text_color(rgb(0xf3c97a))
+                        .text_color(rgb(WARNING_TEXT))
                         .child(format!("Attenzione: {}", warnings.join(" · ")))
                 }
             });
@@ -1754,7 +1906,7 @@ impl SshDashApp {
                 div()
                     .pt_2()
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
+                    .text_color(rgb(INFO))
                     .child("lettura metriche in corso…"),
             );
         }
@@ -1764,33 +1916,55 @@ impl SshDashApp {
                     .mt_2()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0x2a1416))
+                    .bg(rgb(ERROR_SURFACE))
                     .border_1()
-                    .border_color(rgb(0x5b2226))
+                    .border_color(rgb(ERROR_BORDER))
                     .text_xs()
-                    .text_color(rgb(0xf3a3a3))
+                    .text_color(rgb(ERROR_TEXT))
                     .child(error.clone()),
             );
         }
         card
     }
 
+    fn start_tunnel_polling(&mut self, cx: &mut Context<Self>) {
+        if self.tunnel_polling {
+            return;
+        }
+        self.tunnel_polling = true;
+        cx.spawn(async move |this: WeakEntity<Self>, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let keep_polling = this.update(cx, |app, cx| {
+                app.poll_tunnels(cx);
+                app.tunnel_polling = app.tunnels.iter().any(|entry| entry.child.is_some());
+                app.tunnel_polling
+            });
+            if keep_polling.ok() != Some(true) {
+                break;
+            }
+        })
+        .detach();
+    }
+
     fn poll_tunnels(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
-        for tunnel in self.tunnels.iter_mut() {
-            if let Some(child) = tunnel.child.as_mut() {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        tunnel.child = None;
-                        tunnel.status = format!("terminato ({status})");
-                        changed = true;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tunnel.child = None;
-                        tunnel.status = format!("errore: {error}");
-                        changed = true;
-                    }
+        for tunnel in &mut self.tunnels {
+            let Some(process) = tunnel.child.as_mut() else {
+                continue;
+            };
+            match process.poll() {
+                TunnelPoll::Starting => {}
+                TunnelPoll::Active if tunnel.status != TunnelStatus::Active => {
+                    tunnel.status = TunnelStatus::Active;
+                    changed = true;
+                }
+                TunnelPoll::Active => {}
+                TunnelPoll::Ended(reason) => {
+                    tunnel.child.take();
+                    tunnel.status = TunnelStatus::Failed(reason);
+                    changed = true;
                 }
             }
         }
@@ -1801,17 +1975,14 @@ impl SshDashApp {
 
     fn stop_tunnel(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(tunnel) = self.tunnels.iter_mut().find(|t| t.id == id) {
-            if let Some(mut child) = tunnel.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            tunnel.status = "fermato (riavviabile)".to_string();
+            tunnel.child.take();
+            tunnel.status = TunnelStatus::Stopped;
         }
         cx.notify();
     }
 
     fn add_tunnel(&mut self, cx: &mut Context<Self>) {
-        let Some(host) = self.hosts.get(self.selected).cloned() else {
+        let Some(host) = self.selected_connection() else {
             return;
         };
         let local_port: u16 = self
@@ -1839,76 +2010,39 @@ impl SshDashApp {
         } else {
             remote_host_raw
         };
-        let flag = match self.tunnel_side {
-            TunnelSide::Local => "-L",
-            TunnelSide::Remote => "-R",
+        let side = self.tunnel_side;
+        let definition = TunnelDef {
+            host_alias: host.alias.clone(),
+            side: side.flag().to_string(),
+            local_port,
+            remote_host,
+            remote_port,
         };
-        let spec = format!("{local_port}:{remote_host}:{remote_port}");
-        let mut command = std::process::Command::new("ssh");
-        command
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-o")
-            .arg("ConnectTimeout=5")
-            .arg("-o")
-            .arg("StrictHostKeyChecking=accept-new")
-            .arg("-o")
-            .arg("ExitOnForwardFailure=yes")
-            .arg("-o")
-            .arg("ServerAliveInterval=30");
-        if let Some(identity) = &host.identity_file {
-            command
-                .arg("-o")
-                .arg("IdentitiesOnly=yes")
-                .arg("-i")
-                .arg(identity);
+        if let Some(index) = self.persisted.tunnels.iter().position(|saved| {
+            host.has_alias(&saved.host_alias)
+                && saved.side == definition.side
+                && saved.local_port == definition.local_port
+                && saved.remote_host == definition.remote_host
+                && saved.remote_port == definition.remote_port
+        }) {
+            self.start_tunnel_by_id(self.tunnels[index].id, cx);
+            return;
         }
-        command
-            .arg("-N")
-            .arg(flag)
-            .arg(&spec)
-            .arg("-p")
-            .arg(host.port.to_string())
-            .arg(host.ssh_target())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-
-        match command.spawn() {
-            Ok(child) => {
-                let pid = child.id();
-                let id = self.next_tunnel_id;
-                self.next_tunnel_id += 1;
-                let side = self.tunnel_side;
-                self.tunnels.push(TunnelEntry {
-                    id,
-                    host_alias: host.alias.clone(),
-                    side,
-                    local_port,
-                    remote_host: remote_host.clone(),
-                    remote_port,
-                    child: Some(child),
-                    status: format!("attivo (PID {pid})"),
-                });
-                self.persisted.tunnels.push(TunnelDef {
-                    host_alias: host.alias.clone(),
-                    side: side.flag().to_string(),
-                    local_port,
-                    remote_host,
-                    remote_port,
-                });
-                let _ = save_state(&self.persisted);
-                self.notice = Some(format!(
-                    "Tunnel {} avviato via {}",
-                    flag,
-                    self.host_display(&host.alias)
-                ));
-            }
-            Err(error) => {
-                self.notice = Some(format!("Tunnel non avviato: {error}"));
-            }
-        }
-        cx.notify();
+        let id = self.next_tunnel_id;
+        self.next_tunnel_id += 1;
+        self.tunnels.push(TunnelEntry {
+            id,
+            host_alias: definition.host_alias.clone(),
+            side,
+            local_port,
+            remote_host: definition.remote_host.clone(),
+            remote_port,
+            child: None,
+            status: TunnelStatus::Saved,
+        });
+        self.persisted.tunnels.push(definition);
+        self.persist_settings();
+        self.start_tunnel_by_id(id, cx);
     }
 
     fn side_chip(
@@ -1926,11 +2060,15 @@ impl SshDashApp {
             .h(px(28.0))
             .px_3()
             .rounded_md()
-            .bg(if active { rgb(ACCENT) } else { rgb(PANEL) })
+            .bg(if active {
+                rgba(ACCENT_TINT)
+            } else {
+                rgb(PANEL)
+            })
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
             .text_xs()
-            .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+            .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
             .cursor_pointer()
             .on_click(cx.listener(move |app, _event, _window, cx| {
                 app.tunnel_side = side;
@@ -1950,12 +2088,12 @@ impl SshDashApp {
             .px_2()
             .py_2()
             .rounded_md()
-            .bg(rgb(0x10131a))
+            .bg(rgb(BG))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if active { rgb(GREEN) } else { rgb(MUTED) })
+                    .text_color(tunnel.status.color())
                     .child(tunnel.side.label()),
             )
             .child(
@@ -1965,15 +2103,21 @@ impl SshDashApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(div().text_sm().truncate().child(format!(
-                        "{} -> {}:{}",
-                        tunnel.local_port, tunnel.remote_host, tunnel.remote_port
-                    )))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_family(MONO_FONT)
+                            .truncate()
+                            .child(format!(
+                                "{} -> {}:{}",
+                                tunnel.local_port, tunnel.remote_host, tunnel.remote_port
+                            )),
+                    )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(tunnel.status.clone()),
+                            .text_color(tunnel.status.color())
+                            .child(tunnel.status.label()),
                     ),
             )
             .child(if active {
@@ -1985,8 +2129,8 @@ impl SshDashApp {
                     .h(px(26.0))
                     .px_3()
                     .rounded_md()
-                    .bg(rgb(0x7f1d1d))
-                    .text_color(rgb(0xffffff))
+                    .bg(rgb(DESTRUCTIVE_FILL))
+                    .text_color(rgb(TEXT))
                     .text_xs()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -2008,7 +2152,7 @@ impl SshDashApp {
                             .px_3()
                             .rounded_md()
                             .bg(rgb(ACCENT))
-                            .text_color(rgb(0xffffff))
+                            .text_color(rgb(BG))
                             .text_xs()
                             .cursor_pointer()
                             .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -2025,7 +2169,7 @@ impl SshDashApp {
                             .h(px(26.0))
                             .px_3()
                             .rounded_md()
-                            .bg(rgb(0x1f2430))
+                            .bg(rgb(PANEL_SELECTED))
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .cursor_pointer()
@@ -2090,7 +2234,7 @@ impl SshDashApp {
                         div()
                             .w(px(104.0))
                             .flex_none()
-                            .child(Input::new(&self.tun_local_input)),
+                            .child(Input::new(&self.tun_local_input).font_family(MONO_FONT)),
                     )
                     .child(self.side_chip("tun-side-local", "Locale (-L)", TunnelSide::Local, cx))
                     .child(self.side_chip("tun-side-remote", "Remoto (-R)", TunnelSide::Remote, cx))
@@ -2098,13 +2242,13 @@ impl SshDashApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.tun_host_input)),
+                            .child(Input::new(&self.tun_host_input).font_family(MONO_FONT)),
                     )
                     .child(
                         div()
                             .w(px(84.0))
                             .flex_none()
-                            .child(Input::new(&self.tun_remote_input)),
+                            .child(Input::new(&self.tun_remote_input).font_family(MONO_FONT)),
                     )
                     .child(self.action_button(
                         "tunnel-add",
@@ -2122,12 +2266,7 @@ impl SshDashApp {
             );
 
         if let Some(notice) = &self.notice {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .child(notice.clone()),
-            );
+            card = card.child(div().text_xs().text_color(rgb(INFO)).child(notice.clone()));
         }
 
         if rows.is_empty() {
@@ -2154,7 +2293,7 @@ impl SshDashApp {
         if self.term_session.is_some() || self.term_busy {
             return;
         }
-        let Some(host) = self.hosts.get(self.selected).cloned() else {
+        let Some(host) = self.selected_connection() else {
             return;
         };
         self.term_session_generation += 1;
@@ -2204,10 +2343,7 @@ impl SshDashApp {
                 if line.contains("Pseudo-terminal will not be allocated") {
                     continue;
                 }
-                if tx_err
-                    .send(TermEvent::Line(format!("[stderr] {line}")))
-                    .is_err()
-                {
+                if tx_err.send(TermEvent::Line(TermKind::Error, line)).is_err() {
                     break;
                 }
             }
@@ -2225,20 +2361,26 @@ impl SshDashApp {
                         while let Some(pos) = pending.find('\n') {
                             let line: String = pending.drain(..=pos).collect();
                             let clean = line.trim_end_matches(['\n', '\r']).to_string();
-                            if tx_ev.send(TermEvent::Line(clean)).is_err() {
+                            if tx_ev
+                                .send(TermEvent::Line(TermKind::Output, clean))
+                                .is_err()
+                            {
                                 break 'read_loop;
                             }
                         }
                     }
                     Err(_) => {
                         if !pending.is_empty() {
-                            let _ = tx_ev.send(TermEvent::Line(std::mem::take(&mut pending)));
+                            let _ = tx_ev.send(TermEvent::Line(
+                                TermKind::Output,
+                                std::mem::take(&mut pending),
+                            ));
                         }
                     }
                 }
             }
             if !pending.is_empty() {
-                let _ = tx_ev.send(TermEvent::Line(pending));
+                let _ = tx_ev.send(TermEvent::Line(TermKind::Output, pending));
             }
             let _ = tx_ev.send(TermEvent::Exited);
         });
@@ -2263,11 +2405,8 @@ impl SshDashApp {
                         return;
                     }
                     match event {
-                        TermEvent::Line(text) => {
-                            app.term_lines.push(TermLine {
-                                kind: TermKind::Output,
-                                text,
-                            });
+                        TermEvent::Line(kind, text) => {
+                            app.term_lines.push(TermLine { kind, text });
                         }
                         TermEvent::Exited => {
                             app.term_session = None;
@@ -2401,7 +2540,7 @@ impl SshDashApp {
         }
         let (Some(key), Some(host)) = (
             self.selected_key.and_then(|i| self.keys.get(i).cloned()),
-            self.hosts.get(self.selected).cloned(),
+            self.selected_connection(),
         ) else {
             return;
         };
@@ -2497,7 +2636,7 @@ impl SshDashApp {
             .bg(if selected {
                 rgb(PANEL_SELECTED)
             } else {
-                rgb(0x10131a)
+                rgb(BG)
             })
             .hover(|style| style.bg(rgb(PANEL_HOVER)))
             .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -2509,7 +2648,7 @@ impl SshDashApp {
                     .w(px(84.0))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x60a5fa))
+                    .text_color(rgb(INFO))
                     .child(key.key_type.clone()),
             )
             .child(
@@ -2525,6 +2664,7 @@ impl SshDashApp {
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .truncate()
+                            .font_family(MONO_FONT)
                             .child(format!("{} · {}", key.comment, key.fingerprint)),
                     ),
             )
@@ -2584,7 +2724,7 @@ impl SshDashApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
+                    .text_color(rgb(INFO))
                     .child("lettura chiavi in corso…"),
             );
         }
@@ -2593,11 +2733,11 @@ impl SshDashApp {
                 div()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0x2a1416))
+                    .bg(rgb(ERROR_SURFACE))
                     .border_1()
-                    .border_color(rgb(0x5b2226))
+                    .border_color(rgb(ERROR_BORDER))
                     .text_xs()
-                    .text_color(rgb(0xf3a3a3))
+                    .text_color(rgb(ERROR_TEXT))
                     .child(error.clone()),
             );
         }
@@ -2629,7 +2769,7 @@ impl SshDashApp {
                         .gap_2()
                         .p_3()
                         .rounded_lg()
-                        .bg(rgb(0x171b24))
+                        .bg(rgb(PANEL_SELECTED))
                         .border_1()
                         .border_color(rgb(BORDER))
                         .child(
@@ -2670,7 +2810,7 @@ impl SshDashApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.key_name_input)),
+                        .child(Input::new(&self.key_name_input).font_family(MONO_FONT)),
                 )
                 .child(self.action_button(
                     "key-generate",
@@ -2702,27 +2842,25 @@ impl SshDashApp {
             entry.remote_host.clone(),
             entry.remote_port,
         );
-        let Some(host) = self.hosts.iter().find(|h| h.alias == alias).cloned() else {
-            self.notice = Some(format!("Host tunnel {alias} non presente in ~/.ssh/config"));
+        if !self.hosts.iter().any(|host| {
+            host.config_error.is_none() && host.has_alias(&alias) && self.host_in_scope(host)
+        }) {
+            self.notice = Some(format!(
+                "Host tunnel {alias} non disponibile sulla rete corrente"
+            ));
             cx.notify();
             return;
-        };
-        match make_tunnel_child(&host, side, local_port, &remote_host, remote_port) {
-            Ok(child) => {
-                let pid = child.id();
-                if let Some(entry) = self.tunnels.iter_mut().find(|t| t.id == id) {
-                    entry.child = Some(child);
-                    entry.status = format!("attivo (PID {pid})");
+        }
+        let result = TunnelProcess::start(&alias, side, local_port, &remote_host, remote_port);
+        if let Some(entry) = self.tunnels.iter_mut().find(|t| t.id == id) {
+            match result {
+                Ok(process) => {
+                    entry.child = Some(process);
+                    entry.status = TunnelStatus::Starting;
+                    self.start_tunnel_polling(cx);
                 }
-                self.notice = Some(format!(
-                    "Tunnel {} riavviato via {}",
-                    side.flag(),
-                    self.host_display(&alias)
-                ));
-            }
-            Err(error) => {
-                if let Some(entry) = self.tunnels.iter_mut().find(|t| t.id == id) {
-                    entry.status = format!("avvio fallito: {error}");
+                Err(error) => {
+                    entry.status = TunnelStatus::Failed(format!("Avvio fallito: {error}"))
                 }
             }
         }
@@ -2731,19 +2869,9 @@ impl SshDashApp {
 
     fn remove_tunnel(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(position) = self.tunnels.iter().position(|t| t.id == id) {
-            let entry = self.tunnels.remove(position);
-            if let Some(mut child) = entry.child {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            self.persisted.tunnels.retain(|def| {
-                !(def.host_alias == entry.host_alias
-                    && def.side == entry.side.flag()
-                    && def.local_port == entry.local_port
-                    && def.remote_host == entry.remote_host
-                    && def.remote_port == entry.remote_port)
-            });
-            let _ = save_state(&self.persisted);
+            self.tunnels.remove(position);
+            self.persisted.tunnels.remove(position);
+            self.persist_settings();
         }
         cx.notify();
     }
@@ -2782,43 +2910,147 @@ impl SshDashApp {
         }
     }
 
-    fn latency_sparkline(&self, state: &HostState) -> impl IntoElement {
-        if state.latencies.is_empty() {
-            return div().into_any_element();
-        }
-        let max = *state.latencies.iter().max().unwrap_or(&1);
-        let max_f = max.max(1) as f32;
-        let min = *state.latencies.iter().min().unwrap_or(&0);
-        let sum: u128 = state.latencies.iter().sum();
-        let avg = sum / state.latencies.len() as u128;
-        let color = status_color(state.result.status);
-        let bars: Vec<_> = state
-            .latencies
-            .iter()
-            .map(|value| {
-                let height = 3.0 + 21.0 * (*value as f32 / max_f);
-                div().w(px(3.0)).h(px(height)).bg(color)
-            })
-            .collect();
-        div()
+    fn probe_history(&self, state: &HostState) -> impl IntoElement {
+        let history = &state.history;
+        let mut panel = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .overflow_hidden()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
             .child(
                 div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Controlli SSH"),
+            );
+
+        let Some(summary) = history.summary() else {
+            return panel.child(
+                div()
+                    .py_3()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("In attesa del primo controllo"),
+            );
+        };
+        let success = 100.0 * summary.online as f64 / summary.total as f64;
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(MONO_FONT)
+                                .child(format!("{success:.0}%")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format!("{} / {} riusciti", summary.online, summary.total)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("Ultimo · {}", state.checked_text())),
+                ),
+        );
+
+        if let Some(latency) = summary.latency {
+            let max = latency.max.max(1) as f32;
+            let latency_bars = history.samples().map(|sample| {
+                div()
+                    .flex_1()
+                    .h_full()
                     .flex()
-                    .items_end()
-                    .gap_0()
-                    .h(px(26.0))
-                    .overflow_hidden()
-                    .children(bars),
+                    .flex_col()
+                    .justify_end()
+                    .children(sample.latency_ms.map(|ms| {
+                        let height = 3.0 + 65.0 * ms as f32 / max;
+                        div().w_full().h(px(height)).rounded_t_sm().bg(rgb(INFO))
+                    }))
+            });
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Latenza TCP"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{}–{} ms · media {} ms",
+                                        latency.min, latency.max, latency.mean
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .bg(rgb(BG))
+                            .rounded_md()
+                            .h(px(76.0))
+                            .px_2()
+                            .pt_1()
+                            .flex()
+                            .items_end()
+                            .gap(px(2.0))
+                            .children(latency_bars),
+                    ),
+            );
+        }
+
+        let outcomes = history.samples().map(|sample| {
+            div()
+                .flex_1()
+                .h(px(7.0))
+                .rounded_sm()
+                .bg(status_color(sample.status))
+        });
+        panel
+            .child(div().flex().items_center().gap(px(2.0)).children(outcomes))
+            .child(
+                div().flex().flex_wrap().gap_3().children(
+                    [
+                        ("Riuscito", ACCENT),
+                        ("Errore SSH", AMBER),
+                        ("Non raggiungibile", RED),
+                    ]
+                    .into_iter()
+                    .map(|(label, color)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().size(px(6.0)).rounded_full().bg(rgb(color)))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                    }),
+                ),
             )
-            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                "latenza: min {min} ms · media {avg} ms · max {max} ms (ultimi {})",
-                state.latencies.len()
-            )))
-            .into_any_element()
     }
 
     fn toast_allowed(&mut self, key: &str) -> bool {
@@ -2832,8 +3064,11 @@ impl SshDashApp {
     }
 
     fn persist_settings(&mut self) {
-        if let Err(error) = save_state(&self.persisted) {
-            log::warn!("salvataggio impostazioni fallito: {error}");
+        if let Some(saves) = &self.state_saves {
+            if saves.send(self.persisted.clone()).is_err() {
+                self.state_save_error =
+                    Some("Salvataggio delle impostazioni non disponibile".into());
+            }
         }
     }
 
@@ -2873,7 +3108,7 @@ impl SshDashApp {
         };
         let mac = self
             .persisted
-            .mac_for(&host.alias)
+            .profile_mac(&host.alias, host.alternate_aliases())
             .map(format_mac)
             .unwrap_or_else(|| "-".to_string());
         div()
@@ -2889,6 +3124,7 @@ impl SshDashApp {
             .border_color(rgb(BORDER))
             .text_xs()
             .text_color(rgb(MUTED))
+            .font_family(MONO_FONT)
             .child(format!(
                 "{} · {} · latenza {} · MAC {} · controllo {}",
                 host.endpoint(),
@@ -2899,335 +3135,81 @@ impl SshDashApp {
             ))
     }
 
-    fn compute_known_imports(&self) -> Vec<String> {
-        let configured: Vec<String> = self.hosts.iter().map(|h| h.host_name.clone()).collect();
-        known_host_entries()
-            .into_iter()
-            .filter(|entry| !configured.contains(entry))
-            .collect()
+    fn refresh_dashboard(&mut self, cx: &mut Context<Self>) {
+        self.reload_hosts(cx);
+        if self.tab == Tab::Overview && self.discovery.open {
+            self.start_discovery_scan(cx);
+        }
     }
 
     fn reload_hosts(&mut self, cx: &mut Context<Self>) {
-        let new_hosts = load_ssh_config().unwrap_or_else(|error| {
-            log::warn!("rilettura ~/.ssh/config fallita: {error}");
-            Vec::new()
-        });
-        let old_alias = self.hosts.get(self.selected).map(|h| h.alias.clone());
-        let mut new_states = Vec::with_capacity(new_hosts.len());
-        for host in &new_hosts {
-            match self
-                .hosts
-                .iter()
-                .position(|existing| existing.alias == host.alias)
-            {
-                Some(position) => {
-                    let result = self.states[position].result.clone();
-                    let checked_at = self.states[position].checked_at;
-                    let latencies = std::mem::take(&mut self.states[position].latencies);
-                    new_states.push(HostState {
-                        result,
-                        checked_at,
-                        latencies,
-                    });
-                }
-                None => new_states.push(HostState::waiting()),
-            }
-        }
-        self.hosts = new_hosts;
-        self.states = new_states;
-        if let Some(alias) = old_alias {
-            if let Some(position) = self.hosts.iter().position(|h| h.alias == alias) {
-                self.selected = position;
-            }
-        }
-        if self.selected >= self.hosts.len() {
-            self.selected = 0;
-        }
-        self.known_imports = self.compute_known_imports();
-        cx.notify();
-    }
-
-    fn open_discovery(&mut self, cx: &mut Context<Self>) {
-        self.discovery_open = true;
-        self.known_imports = self.compute_known_imports();
-        if let Some(ip) = local_ipv4() {
-            self.disc_subnet = format!("{}/24", subnet_base(ip));
-        }
-        cx.notify();
-    }
-
-    pub fn open_discovery_at_startup(&mut self, cx: &mut Context<Self>) {
-        self.open_discovery(cx);
-        self.start_discovery_scan(cx);
-    }
-
-    fn close_discovery(&mut self, cx: &mut Context<Self>) {
-        self.discovery_open = false;
-        cx.notify();
-    }
-
-    fn start_discovery_scan(&mut self, cx: &mut Context<Self>) {
-        if self.discovery_loading {
+        if self.hosts_loading || self.discovery.importing {
             return;
         }
-        let Some(ip) = local_ipv4() else {
-            self.discovery_error = Some("IP locale non determinabile".to_string());
-            cx.notify();
-            return;
-        };
-        let base = subnet_base(ip);
-        self.disc_subnet = format!("{base}/24");
-        self.discovery_loading = true;
-        self.discovery_error = None;
-        self.discovered.clear();
+        self.hosts_loading = true;
         cx.notify();
-
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<DiscoveredHost>>();
-        runtime().spawn(async move {
-            let found = discover_ssh_hosts(base).await;
-            let _ = sender.send(found);
-        });
-
+        let task = runtime().spawn(load_ssh_config());
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            if let Some(found) = receiver.recv().await {
-                let _ = this.update(cx, |app, cx| {
-                    app.discovery_loading = false;
-                    app.discovered = found;
-                    app.known_imports = app.compute_known_imports();
-                    cx.notify();
-                });
-            }
+            let result = task
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|result| result);
+            let _ = this.update(cx, |app, cx| {
+                app.hosts_loading = false;
+                match result {
+                    Ok(hosts) => app.apply_hosts(hosts, cx),
+                    Err(error) => {
+                        app.notice = Some(format!("Impossibile leggere il config SSH: {error}"));
+                        cx.notify();
+                    }
+                }
+            });
         })
         .detach();
     }
 
-    fn add_discovered_host_from(&mut self, ip: String, cx: &mut Context<Self>) {
-        let alias = ssh_dash_core::generated_alias(&ip);
-        if self.hosts.iter().any(|h| h.alias == alias) {
-            self.notice = Some(format!("Alias {alias} esiste gia in ~/.ssh/config"));
-            cx.notify();
-            return;
-        }
-        let user = self.disc_user_input.read(cx).value().trim().to_string();
-        match append_host_to_config(&alias, &ip, &user) {
-            Ok(_) => {
-                self.notice = Some(format!(
-                    "Host {alias} ({ip}) aggiunto a ~/.ssh/config (backup salvato)"
-                ));
-                self.reload_hosts(cx);
-                self.start_scan(cx);
-            }
-            Err(error) => {
-                self.discovery_error = Some(error);
-                cx.notify();
-            }
-        }
-    }
-
-    fn discovered_row(&self, found: &DiscoveredHost, cx: &mut Context<Self>) -> impl IntoElement {
-        let ip = found.ip.clone();
-        let in_config = self.hosts.iter().any(|h| h.host_name == found.ip);
-        div()
-            .id(format!("disc-row-{}", found.ip))
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_2()
-            .rounded_md()
-            .bg(rgb(0x10131a))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(div().text_sm().truncate().child(found.ip.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .truncate()
-                            .child(found.banner.clone()),
-                    ),
-            )
-            .child(if in_config {
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("in config")
-                    .into_any_element()
-            } else {
-                div()
-                    .id(format!("disc-add-{}", found.ip))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(26.0))
-                    .px_3()
-                    .rounded_md()
-                    .bg(rgb(ACCENT))
-                    .text_color(rgb(0xffffff))
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |app, _event, _window, cx| {
-                        app.add_discovered_host_from(ip.clone(), cx);
-                    }))
-                    .child("Aggiungi")
-                    .into_any_element()
-            })
-    }
-
-    fn discovery_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(MUTED))
-                            .child("SCOPRI HOST"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(self.action_button(
-                                "disc-scan",
-                                "Scansiona rete locale",
-                                !self.discovery_loading,
-                                |app, cx| app.start_discovery_scan(cx),
-                                cx,
-                            ))
-                            .child(self.action_button(
-                                "disc-close",
-                                "Chiudi",
-                                true,
-                                |app, cx| app.close_discovery(cx),
-                                cx,
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Utente remoto"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.disc_user_input)),
-                    ),
-            );
-
-        let status_text = if self.discovery_loading {
-            format!("scansione {} sulla porta 22 in corso…", self.disc_subnet)
-        } else if self.discovered.is_empty() {
-            "Nessuna scansione eseguita: premi Scansiona rete locale.".to_string()
-        } else {
-            format!(
-                "{} host SSH trovati in {}",
-                self.discovered.len(),
-                self.disc_subnet
-            )
-        };
-        card = card.child(div().text_xs().text_color(rgb(MUTED)).child(status_text));
-
-        if let Some(error) = &self.discovery_error {
-            card = card.child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(0x2a1416))
-                    .border_1()
-                    .border_color(rgb(0x5b2226))
-                    .text_xs()
-                    .text_color(rgb(0xf3a3a3))
-                    .child(error.clone()),
-            );
-        }
-
-        if !self.known_imports.is_empty() {
-            let known_rows: Vec<_> = self
-                .known_imports
+    fn apply_hosts(&mut self, new_hosts: Vec<SshHost>, cx: &mut Context<Self>) {
+        let old_selected = self.hosts.get(self.selected);
+        let selection = old_selected.and_then(|previous| {
+            new_hosts
                 .iter()
-                .map(|ip| {
-                    let found = DiscoveredHost {
-                        ip: ip.clone(),
-                        banner: "da known_hosts".to_string(),
-                    };
-                    self.discovered_row(&found, cx)
+                .position(|host| host.has_alias(&previous.alias))
+                .or_else(|| {
+                    new_hosts
+                        .iter()
+                        .position(|host| previous.same_profile(host))
                 })
-                .collect();
-            card = card
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(MUTED))
-                        .child("IN known_hosts, NON IN CONFIG"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .overflow_hidden()
-                        .children(known_rows),
-                );
+        });
+        let index = selection.unwrap_or(0);
+        let reset_selection = old_selected.is_some_and(|previous| {
+            !new_hosts.get(index).is_some_and(|host| {
+                previous.alias == host.alias && (previous.same_profile(host) || previous == host)
+            })
+        });
+        let mut old_states: Vec<_> = std::mem::take(&mut self.states)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.states = new_hosts
+            .iter()
+            .map(|host| {
+                self.hosts
+                    .iter()
+                    .position(|previous| previous.same_profile(host))
+                    .and_then(|position| old_states[position].take())
+                    .unwrap_or_else(HostState::waiting)
+            })
+            .collect();
+        self.hosts = new_hosts;
+        self.selected = index;
+        if reset_selection {
+            self.select_host(index);
         }
-
-        if !self.discovered.is_empty() {
-            let rows: Vec<_> = self
-                .discovered
-                .iter()
-                .map(|found| self.discovered_row(found, cx))
-                .collect();
-            card = card
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(MUTED))
-                        .child("TROVATI IN RETE"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .overflow_hidden()
-                        .children(rows),
-                );
-        }
-
-        card.child(
-            div()
-                .text_xs()
-                .text_color(rgb(MUTED))
-                .child("Aggiungi scrive un blocco Host in ~/.ssh/config (con backup datato) e ricarica la lista."),
-        )
+        self.scan_generation += 1;
+        self.scanning = false;
+        self.refresh_known_imports();
+        self.start_scan(cx);
+        cx.notify();
     }
 
     fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3244,8 +3226,12 @@ impl SshDashApp {
                     .h(px(26.0))
                     .px_2()
                     .rounded_md()
-                    .bg(if active { rgb(ACCENT) } else { rgb(0x1f2430) })
-                    .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+                    .bg(if active {
+                        rgba(ACCENT_TINT)
+                    } else {
+                        rgb(PANEL_SELECTED)
+                    })
+                    .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
                     .text_xs()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -3292,10 +3278,10 @@ impl SshDashApp {
                             .bg(if notifications_on {
                                 rgb(ACCENT)
                             } else {
-                                rgb(0x1f2430)
+                                rgb(PANEL_SELECTED)
                             })
                             .text_color(if notifications_on {
-                                rgb(0xffffff)
+                                rgb(BG)
                             } else {
                                 rgb(MUTED)
                             })
@@ -3402,12 +3388,12 @@ impl SshDashApp {
 
     fn action_button(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         label: &'static str,
         enabled: bool,
-        action: fn(&mut Self, &mut Context<Self>),
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         div()
             .id(id)
             .flex()
@@ -3416,20 +3402,41 @@ impl SshDashApp {
             .h(px(28.0))
             .px_3()
             .rounded_md()
-            .bg(if enabled { rgb(ACCENT) } else { rgb(0x1f2430) })
-            .text_color(if enabled {
-                rgb(0xffffff)
-            } else {
-                rgb(0x5b6270)
-            })
+            .bg(rgb(PANEL_SELECTED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_color(rgb(if enabled { TEXT } else { MUTED }))
             .text_xs()
-            .cursor_pointer()
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(PANEL_HOVER)).border_color(rgb(BORDER_STRONG)))
+            })
             .on_click(cx.listener(move |app, _event, _window, cx| {
                 if enabled {
                     action(app, cx);
                 }
             }))
             .child(label)
+    }
+
+    fn primary_action_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        enabled: bool,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.action_button(id, label, enabled, action, cx)
+            .when(enabled, |button| {
+                button
+                    .bg(rgb(ACCENT))
+                    .border_color(rgb(ACCENT))
+                    .text_color(rgb(BG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(|style| style.bg(rgb(ACCENT_HOVER)).border_color(rgb(ACCENT_HOVER)))
+            })
     }
 
     fn tab_chip(
@@ -3448,12 +3455,16 @@ impl SshDashApp {
             .py_1()
             .rounded_full()
             .cursor_pointer()
-            .bg(if active { rgb(ACCENT) } else { rgb(PANEL) })
+            .bg(if active {
+                rgba(ACCENT_TINT)
+            } else {
+                rgb(PANEL)
+            })
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+            .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
             .on_click(cx.listener(move |app, _event, _window, cx| {
                 app.set_tab(tab, cx);
             }))
@@ -3461,6 +3472,10 @@ impl SshDashApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "f5" {
+            self.refresh_dashboard(cx);
+            return;
+        }
         if !event.keystroke.modifiers.control {
             return;
         }
@@ -3476,7 +3491,7 @@ impl SshDashApp {
             "r" => match self.tab {
                 Tab::Files => self.reload_files(cx),
                 Tab::Metrics => self.fetch_metrics_selected(cx),
-                _ => self.start_scan(cx),
+                _ => self.refresh_dashboard(cx),
             },
             _ => {}
         }
@@ -3491,13 +3506,24 @@ impl SshDashApp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(div().text_xs().text_color(rgb(MUTED)).child(label))
-            .child(div().text_xs().child(value))
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(MONO_FONT)
+                    .min_w_0()
+                    .child(value),
+            )
     }
 
     fn host_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let host = &self.hosts[index];
         let state = &self.states[index];
-        let status = state.result.status;
+        let in_scope = self.host_in_scope(host);
+        let status = if in_scope {
+            state.result.status
+        } else {
+            HostStatus::Unknown
+        };
         let selected = index == self.selected;
 
         div()
@@ -3516,6 +3542,10 @@ impl SshDashApp {
             })
             .hover(|style| style.bg(rgb(PANEL_HOVER)))
             .on_click(cx.listener(move |app, _event, _window, cx| {
+                app.auto_selected = true;
+                if app.tab == Tab::Networks {
+                    app.tab = Tab::Overview;
+                }
                 app.select_host(index);
                 cx.notify();
             }))
@@ -3539,29 +3569,40 @@ impl SshDashApp {
                             .truncate()
                             .child(self.host_display(&host.alias)),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).truncate().child({
-                        let endpoint = host.endpoint();
-                        match self.persisted.custom_alias(&host.alias) {
-                            Some(_) => format!("{endpoint} · {}", host.alias),
-                            None => endpoint,
-                        }
-                    })),
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(MONO_FONT)
+                            .text_color(rgb(MUTED))
+                            .truncate()
+                            .child({
+                                let endpoint = host.endpoint();
+                                match self.profile_name(host) {
+                                    Some(_) => format!("{endpoint} · {}", host.alias),
+                                    None => endpoint,
+                                }
+                            }),
+                    ),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(status_color(status))
-                    .child(state.latency_text()),
+                    .font_family(MONO_FONT)
+                    .child(if in_scope {
+                        state.latency_text()
+                    } else {
+                        "Fuori rete".into()
+                    }),
             )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<_> = (0..self.hosts.len())
-            .map(|index| self.host_row(index, cx))
-            .collect();
+        let rows = self.network_sidebar_rows(cx);
 
         div()
-            .w(px(300.0))
+            .w(px(235.0))
+            .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
@@ -3577,50 +3618,10 @@ impl SshDashApp {
                     .overflow_y_scrollbar()
                     .children(rows),
             )
-            .child(
-                div()
-                    .p_3()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("verde online · giallo SSH/auth · rosso spento\nCtrl+B browser file · Ctrl+R ricarica"),
-            )
     }
 
-    fn details(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(host) = self.hosts.get(self.selected) else {
-            return div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .child("Nessun host trovato in ~/.ssh/config")
-                .into_any_element();
-        };
-        let state = &self.states[self.selected];
-        let status = state.result.status;
-        let color = status_color(status);
-
-        let pill = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_full()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(color)
-            .text_xs()
-            .text_color(color)
-            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
-            .child(status.label());
-
-        let connection = div()
+    fn connection_details(&self, host: &SshHost, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut connection = div()
             .flex()
             .flex_col()
             .gap_1()
@@ -3629,13 +3630,6 @@ impl SshDashApp {
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
-                    .child("CONNESSIONE"),
-            )
             .child(self.info_row(
                 "Utente",
                 host.user.clone().unwrap_or_else(|| "(default)".to_string()),
@@ -3655,40 +3649,134 @@ impl SshDashApp {
                 self.info_row(
                     "MAC",
                     self.persisted
-                        .mac_for(&host.alias)
+                        .profile_mac(&host.alias, host.alternate_aliases())
                         .map(format_mac)
                         .unwrap_or_else(|| "-".to_string()),
                 ),
             );
 
-        let measurement = div()
+        if self.ssh_details_open && !host.alternate_aliases().is_empty() {
+            connection = connection
+                .child(self.info_row("Altri alias SSH", host.alternate_aliases().join(", ")));
+        }
+
+        connection.child(self.rename_button(cx))
+    }
+
+    fn tab_navigation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().flex().gap_2().flex_wrap().children(
+            [
+                ("tab-overview", "Panoramica", Tab::Overview),
+                ("tab-comparison", "Confronto PC", Tab::Comparison),
+                ("tab-files", "Browser file", Tab::Files),
+                ("tab-terminal", "Terminale", Tab::Terminal),
+                ("tab-metrics", "Metriche", Tab::Metrics),
+                ("tab-favorites", "Preferiti", Tab::Favorites),
+                ("tab-keys", "Chiavi", Tab::Keys),
+                ("tab-tunnels", "Tunnel", Tab::Tunnels),
+                ("tab-networks", "Reti", Tab::Networks),
+            ]
+            .into_iter()
+            .map(|(id, label, tab)| self.tab_chip(id, label, self.tab == tab, tab, cx)),
+        )
+    }
+
+    fn details(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.tab == Tab::Networks {
+            return self.networks_view(cx).into_any_element();
+        }
+        let scroll_id = if self.tab == Tab::Overview {
+            self.discovery.details_scroll_id()
+        } else {
+            "host-details"
+        };
+        let Some(host) = self.hosts.get(self.selected) else {
+            if self.tab == Tab::Comparison {
+                return self.comparison_view(cx).into_any_element();
+            }
+            let message = if self.hosts_loading {
+                "Lettura della configurazione SSH…"
+            } else {
+                self.notice
+                    .as_deref()
+                    .unwrap_or("Nessun host trovato in ~/.ssh/config")
+            };
+            let empty = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .overflow_y_scrollbar()
+                .id(scroll_id)
+                .p_4()
+                .gap_3()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child(self.tab_navigation(cx))
+                .child(message.to_string());
+            return if self.discovery.open {
+                empty.child(self.discovery_card(cx)).into_any_element()
+            } else {
+                empty
+                    .child(self.action_button(
+                        "discover-empty",
+                        "Scopri host",
+                        !self.hosts_loading,
+                        |app, cx| app.open_discovery(cx),
+                        cx,
+                    ))
+                    .into_any_element()
+            };
+        };
+        if self.tab == Tab::Comparison {
+            return self.comparison_view(cx).into_any_element();
+        }
+        if !self.host_in_scope(host) {
+            let group = self.host_network(host).unwrap_or_default();
+            return div()
+                .id(scroll_id)
+                .flex_1()
+                .h_full()
+                .overflow_y_scrollbar()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.tab_navigation(cx))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.host_display(&host.alias)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(format!("Fuori rete · {group}")),
+                )
+                .when(self.discovery.open && self.tab == Tab::Overview, |panel| {
+                    panel.child(self.discovery_card(cx))
+                })
+                .into_any_element();
+        }
+        let state = &self.states[self.selected];
+        let status = state.result.status;
+        let color = status_color(status);
+
+        let pill = div()
             .flex()
-            .flex_col()
+            .items_center()
             .gap_1()
-            .p_3()
-            .rounded_lg()
+            .px_2()
+            .py_1()
+            .rounded_full()
             .bg(rgb(PANEL))
             .border_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
-                    .child("STATO"),
-            )
-            .child(self.info_row("Stato", status.label().to_string()))
-            .child({
-                let latency = state.latency_text();
-                let shown = if latency.trim().is_empty() {
-                    "—".to_string()
-                } else {
-                    latency
-                };
-                self.info_row("Latenza", shown)
-            })
-            .child(self.info_row("Ultimo controllo", state.checked_text()))
-            .child(self.latency_sparkline(state));
+            .border_color(color)
+            .text_xs()
+            .text_color(color)
+            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+            .child(status.label());
 
         let mut column = div()
             .flex()
@@ -3710,65 +3798,27 @@ impl SshDashApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.host_display(&host.alias)),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child({
-                                let target = host.ssh_target();
-                                match self.persisted.custom_alias(&host.alias) {
-                                    Some(_) => format!("{} · {}", host.alias, target),
-                                    None => target,
-                                }
-                            })),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(rgb(MUTED))
+                                    .child({
+                                        let target = host.ssh_target();
+                                        match self.profile_name(host) {
+                                            Some(_) => format!("{} · {}", host.alias, target),
+                                            None => target,
+                                        }
+                                    }),
+                            ),
                     )
                     .child(pill),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.tab_chip(
-                        "tab-overview",
-                        "Panoramica",
-                        self.tab == Tab::Overview,
-                        Tab::Overview,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-files",
-                        "Browser file",
-                        self.tab == Tab::Files,
-                        Tab::Files,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-terminal",
-                        "Terminale",
-                        self.tab == Tab::Terminal,
-                        Tab::Terminal,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-metrics",
-                        "Metriche",
-                        self.tab == Tab::Metrics,
-                        Tab::Metrics,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-keys",
-                        "Chiavi",
-                        self.tab == Tab::Keys,
-                        Tab::Keys,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-tunnels",
-                        "Tunnel",
-                        self.tab == Tab::Tunnels,
-                        Tab::Tunnels,
-                        cx,
-                    )),
-            );
+            .child(self.tab_navigation(cx));
 
         match self.tab {
+            Tab::Comparison => return self.comparison_view(cx).into_any_element(),
+            Tab::Networks => unreachable!("la scheda Reti è gestita prima del singolo host"),
             Tab::Files => {
                 column = column
                     .child(self.compact_status_strip(host, state))
@@ -3784,6 +3834,9 @@ impl SshDashApp {
                     .child(self.compact_status_strip(host, state))
                     .child(self.metrics_view(cx));
             }
+            Tab::Favorites => {
+                column = column.child(self.favorites_view(host, cx));
+            }
             Tab::Tunnels => {
                 column = column
                     .child(self.compact_status_strip(host, state))
@@ -3795,20 +3848,57 @@ impl SshDashApp {
                     .child(self.keys_view(cx));
             }
             Tab::Overview => {
-                column = column.child(connection).child(measurement);
-                if self.discovery_open {
+                column = column.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(self.primary_action_button(
+                            "wake",
+                            "Accendi e collegati",
+                            host.is_direct() && self.wake_task.is_none(),
+                            |app, cx| app.wake_selected(cx),
+                            cx,
+                        ))
+                        .child(self.action_button(
+                            "open-discovery",
+                            "Scopri host",
+                            true,
+                            |app, cx| app.open_discovery(cx),
+                            cx,
+                        ))
+                        .children(self.wake_task.as_ref().map(|_| {
+                            self.action_button(
+                                "wake-cancel",
+                                "Annulla attesa",
+                                true,
+                                |app, cx| {
+                                    app.cancel_wake();
+                                    cx.notify();
+                                },
+                                cx,
+                            )
+                        })),
+                );
+
+                if let Some(notice) = &self.notice {
+                    column =
+                        column.child(div().text_xs().text_color(rgb(INFO)).child(notice.clone()));
+                }
+                if self.discovery.open {
                     column = column.child(self.discovery_card(cx));
                 }
+                column = column.child(self.probe_history(state));
                 if let Some(detail) = &state.result.detail {
                     column = column.child(
                         div()
                             .p_3()
                             .rounded_lg()
-                            .bg(rgb(0x1f1a12))
+                            .bg(rgb(WARNING_SURFACE))
                             .border_1()
-                            .border_color(rgb(0x4a3a1a))
+                            .border_color(rgb(WARNING_BORDER))
                             .text_xs()
-                            .text_color(rgb(0xd6b26b))
+                            .text_color(rgb(WARNING_TEXT))
                             .child(detail.clone()),
                     );
                 }
@@ -3820,47 +3910,42 @@ impl SshDashApp {
                 column = column.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .child(self.action_button(
-                            "refresh",
-                            "Aggiorna",
-                            !self.scanning,
-                            |app, cx| app.start_scan(cx),
+                            "toggle-ssh-details",
+                            if self.ssh_details_open {
+                                "Nascondi dettagli SSH"
+                            } else {
+                                "Dettagli SSH"
+                            },
+                            true,
+                            |app, cx| {
+                                app.ssh_details_open = !app.ssh_details_open;
+                                cx.notify();
+                            },
                             cx,
                         ))
                         .child(self.action_button(
-                            "wake",
-                            "Wake on LAN",
+                            "toggle-settings",
+                            if self.settings_open {
+                                "Nascondi impostazioni"
+                            } else {
+                                "Impostazioni"
+                            },
                             true,
-                            |app, cx| app.wake_selected(cx),
+                            |app, cx| {
+                                app.settings_open = !app.settings_open;
+                                cx.notify();
+                            },
                             cx,
-                        ))
-                        .child(self.action_button(
-                            "open-files",
-                            "Browser file",
-                            true,
-                            |app, cx| app.open_files_tab(cx),
-                            cx,
-                        ))
-                        .child(self.action_button(
-                            "open-discovery",
-                            "Scopri host",
-                            true,
-                            |app, cx| app.open_discovery(cx),
-                            cx,
-                        ))
-                        .child(self.rename_button(cx)),
+                        )),
                 );
-
-                column = column.child(self.settings_card(cx));
-
-                if let Some(notice) = &self.notice {
-                    column = column.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x93c5fd))
-                            .child(notice.clone()),
-                    );
+                if self.ssh_details_open {
+                    column = column.child(self.connection_details(host, cx));
+                }
+                if self.settings_open {
+                    column = column.child(self.settings_card(cx));
                 }
             }
         }
@@ -3869,73 +3954,115 @@ impl SshDashApp {
             .flex_1()
             .h_full()
             .overflow_y_scrollbar()
+            .id(scroll_id)
             .p_5()
             .child(column)
             .into_any_element()
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("SSH Dash"),
-                    )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{} host · {} online · aggiornato {}",
-                        self.hosts.len(),
-                        self.online_count(),
-                        self.last_refresh_text()
-                    ))),
+        let current_hosts = self
+            .hosts
+            .iter()
+            .filter(|host| self.host_in_scope(host))
+            .count();
+        let other_hosts = self.hosts.len() - current_hosts;
+        let status = if self.hosts_loading {
+            "Caricamento host…".into()
+        } else if self.scanning {
+            format!(
+                "{} / {} online · controllo…",
+                self.online_count(),
+                current_hosts
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(if self.scanning {
-                                "scansione in corso…"
+        } else {
+            format!(
+                "{} / {} online · {}",
+                self.online_count(),
+                current_hosts,
+                self.last_refresh_text()
+            )
+        };
+        let status = if other_hosts == 0 {
+            status
+        } else {
+            format!("{status} · {other_hosts} fuori rete")
+        };
+        let content =
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            img(self.logo.clone())
+                                .size(px(28.0))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(crate::APP_TITLE),
+                        )
+                        .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(BORDER)))
+                        .child(div().size(px(7.0)).rounded_full().bg(rgb(
+                            if self.online_count() > 0 {
+                                ACCENT
                             } else {
-                                ""
-                            }),
-                    )
-                    .child(self.action_button(
+                                GRAY
+                            },
+                        )))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(status)),
+                )
+                .child({
+                    let actions = div().flex().flex_shrink_0().items_center().gap_2();
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    let actions = actions.child(self.update_button(cx));
+                    actions.child(self.action_button(
                         "refresh-header",
                         "Aggiorna",
-                        !self.scanning,
-                        |app, cx| app.start_scan(cx),
+                        !self.hosts_loading,
+                        |app, cx| app.refresh_dashboard(cx),
                         cx,
-                    )),
-            )
+                    ))
+                });
+
+        #[cfg(windows)]
+        return content.px_4().py_2().border_b_1().border_color(rgb(BORDER));
+        #[cfg(not(windows))]
+        TitleBar::new()
+            .h(px(42.0))
+            .bg(rgb(BG))
+            .border_color(rgb(BORDER))
+            .child(content.pr_3())
     }
 }
 
 impl Render for SshDashApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_rename && self.auto_selected && !self.hosts.is_empty() {
+            self.pending_rename = false;
+            cx.defer_in(window, |app, window, cx| app.start_rename(window, cx));
+        }
         self.maybe_save_window(window);
         if self.term_lines.len() > 500 {
             let excess = self.term_lines.len() - 500;
             self.term_lines.drain(..excess);
         }
         let header = self.header(cx);
-        let sidebar = self.sidebar(cx);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let update_status = self.update_status();
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let update_status: Option<Div> = None;
+        let sidebar = (self.tab != Tab::Comparison).then(|| self.sidebar(cx));
         let details = self.details(cx);
 
         div()
@@ -3949,12 +4076,26 @@ impl Render for SshDashApp {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .child(header)
+            .children(update_status)
+            .children(
+                self.state_notice
+                    .iter()
+                    .chain(&self.state_save_error)
+                    .map(|notice| {
+                        div()
+                            .px_4()
+                            .py_2()
+                            .text_sm()
+                            .text_color(rgb(AMBER))
+                            .child(notice.clone())
+                    }),
+            )
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .overflow_hidden()
-                    .child(sidebar)
+                    .children(sidebar)
                     .child(details),
             )
     }

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::config::SshHost;
+use crate::config::{ssh_client, SshHost};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OUTPUT_CHARS: usize = 16384;
@@ -13,53 +13,19 @@ pub struct RemoteCommandOutput {
     pub text: String,
 }
 
-fn ssh_command(host: &SshHost) -> Command {
-    let mut command = Command::new("ssh");
+fn ssh_command() -> Command {
+    let mut command = Command::from(ssh_client("ssh", true));
     command
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=4")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new");
-    if let Some(identity) = &host.identity_file {
-        command
-            .arg("-o")
-            .arg("IdentitiesOnly=yes")
-            .arg("-i")
-            .arg(identity);
-    }
-    command
-        .arg("-p")
-        .arg(host.port.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .args(["-T", "-o", "SessionType=default"])
+        .kill_on_drop(true);
     command
 }
 
 /// Comando ssh per una shell interattiva persistente (stdin/stdout pipe).
-/// stderr va in null: la sessione interattiva scrive i prompt su stdout.
 pub fn ssh_shell_command(host: &SshHost) -> Command {
-    let mut command = Command::new("ssh");
+    let mut command = ssh_command();
     command
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new");
-    if let Some(identity) = &host.identity_file {
-        command
-            .arg("-o")
-            .arg("IdentitiesOnly=yes")
-            .arg("-i")
-            .arg(identity);
-    }
-    command
-        .arg("-p")
-        .arg(host.port.to_string())
-        .arg(host.ssh_target())
+        .args(["--", &host.alias])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -81,8 +47,8 @@ pub async fn run_remote_command_timeout(
     remote_command: &str,
     timeout: Duration,
 ) -> Result<RemoteCommandOutput, String> {
-    let mut command = ssh_command(host);
-    command.arg(host.ssh_target()).arg(remote_command);
+    let mut command = ssh_command();
+    command.args(["--", &host.alias, remote_command]);
     let run = command.output();
     let output = match tokio::time::timeout(timeout, run).await {
         Ok(Ok(output)) => output,

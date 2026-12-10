@@ -1,10 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod brand;
+#[cfg(windows)]
+mod native_caption;
+mod network;
+mod tunnel;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod updater;
+mod wake;
 
 use app::SshDashApp;
-use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+#[cfg(not(windows))]
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
+
+const APP_TITLE: &str = "SSH Dash";
 
 fn main() {
     env_logger::init();
@@ -20,10 +31,23 @@ fn main() {
     let open_rename = args.iter().any(|arg| arg == "--rename");
     let open_session = args.iter().any(|arg| arg == "--session");
     let open_discovery = args.iter().any(|arg| arg == "--discover");
-    let saved_size = ssh_dash_core::load_state().window_size;
+    let (state_store, state) = ssh_dash_core::StateStore::open();
+    let saved_size = state.window_size;
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        brand::load_fonts(cx);
+
+        #[cfg(windows)]
+        let defaults = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(APP_TITLE.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        #[cfg(not(windows))]
+        let defaults = TitleBar::window_options();
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(
@@ -35,18 +59,27 @@ fn main() {
                 cx,
             )),
             window_min_size: Some(size(px(820.0), px(520.0))),
-            ..TitleBar::window_options()
+            ..defaults
         };
 
         gpui_kit::open_window(options, cx, move |window, cx| {
-            Theme::change(ThemeMode::Dark, Some(window), cx);
+            #[cfg(windows)]
+            if let Err(error) = native_caption::enable(window) {
+                log::error!("Impossibile impostare la barra del titolo di Windows: {error}");
+            }
+            brand::apply(window, cx);
+            window.set_window_title(APP_TITLE);
+            #[cfg(windows)]
+            if let Err(error) = native_caption::set_app_icon(window) {
+                log::warn!("Icona di SSH Dash non disponibile: {error}");
+            }
             cx.new(move |cx| {
-                let mut app = SshDashApp::new(window, cx);
+                let mut app = SshDashApp::new(window, cx, state_store, state);
                 if !startup_tab.is_empty() {
                     app.open_tab_at_startup(&startup_tab, cx);
                 }
                 if open_rename {
-                    app.start_rename_at_startup(window, cx);
+                    app.start_rename_at_startup();
                 }
                 if open_session {
                     app.start_terminal_session_at_startup(cx);

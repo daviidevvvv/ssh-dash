@@ -4,10 +4,14 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::config::SshHost;
+use crate::config::{ssh_client, SshHost};
+
+mod preview;
+
+pub use preview::read_remote_text;
 
 const SFTP_TIMEOUT: Duration = Duration::from_secs(30);
-const PREVIEW_LIMIT: usize = 64 * 1024;
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Una voce di una cartella remota.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,28 +31,15 @@ pub struct RemoteListing {
 }
 
 fn sftp_command(host: &SshHost) -> Command {
-    let mut command = Command::new("sftp");
+    let target = if host.alias.contains(':') {
+        format!("[{}]", host.alias)
+    } else {
+        host.alias.clone()
+    };
+    let mut command = Command::from(ssh_client("sftp", true));
     command
-        .arg("-q")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new");
-    if let Some(identity) = &host.identity_file {
-        command
-            .arg("-o")
-            .arg("IdentitiesOnly=yes")
-            .arg("-i")
-            .arg(identity);
-    }
-    command
-        .arg("-P")
-        .arg(host.port.to_string())
-        .arg("-b")
-        .arg("-")
-        .arg(host.ssh_target())
+        .args(["-q", "-b", "-", "--", &target])
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -56,6 +47,14 @@ fn sftp_command(host: &SshHost) -> Command {
 }
 
 async fn run_sftp(host: &SshHost, script: &str) -> Result<String, String> {
+    run_sftp_with_timeout(host, script, SFTP_TIMEOUT).await
+}
+
+async fn run_sftp_with_timeout(
+    host: &SshHost,
+    script: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let run = async {
         let mut child = sftp_command(host)
             .spawn()
@@ -72,7 +71,7 @@ async fn run_sftp(host: &SshHost, script: &str) -> Result<String, String> {
             .map_err(|error| format!("sftp in attesa fallito: {error}"))
     };
 
-    match tokio::time::timeout(SFTP_TIMEOUT, run).await {
+    match tokio::time::timeout(timeout, run).await {
         Ok(Ok(output)) if output.status.success() => {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
@@ -88,7 +87,7 @@ async fn run_sftp(host: &SshHost, script: &str) -> Result<String, String> {
             ))
         }
         Ok(Err(error)) => Err(error),
-        Err(_) => Err("sftp: timeout (30s)".to_string()),
+        Err(_) => Err(format!("sftp: tempo scaduto ({} s)", timeout.as_secs())),
     }
 }
 
@@ -217,17 +216,24 @@ pub async fn download_file(
     remote_path: &str,
     local_path: &Path,
 ) -> Result<(), String> {
-    run_sftp(
+    let directory = local_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staged = tempfile::Builder::new()
+        .prefix(".ssh-dash-download-")
+        .tempfile_in(directory)
+        .map_err(|error| format!("impossibile preparare il download: {error}"))?
+        .into_temp_path();
+    run_sftp_with_timeout(
         host,
-        &format!("get {} {}\n", quote(remote_path)?, local_arg(local_path)?),
+        &format!("get {} {}\n", quote(remote_path)?, local_arg(&staged)?),
+        TRANSFER_TIMEOUT,
     )
     .await?;
-    if !local_path.is_file() {
-        return Err(format!(
-            "download non completato: file locale {} non trovato",
-            local_path.display()
-        ));
-    }
+    staged
+        .persist(local_path)
+        .map_err(|error| format!("impossibile salvare il download: {error}"))?;
     Ok(())
 }
 
@@ -236,9 +242,10 @@ pub async fn upload_file(
     local_path: &Path,
     remote_path: &str,
 ) -> Result<(), String> {
-    run_sftp(
+    run_sftp_with_timeout(
         host,
         &format!("put {} {}\n", local_arg(local_path)?, quote(remote_path)?),
+        TRANSFER_TIMEOUT,
     )
     .await?;
     Ok(())
@@ -253,40 +260,6 @@ pub async fn delete_remote(host: &SshHost, remote_path: &str, is_dir: bool) -> R
 pub async fn make_remote_dir(host: &SshHost, remote_path: &str) -> Result<(), String> {
     run_sftp(host, &format!("mkdir {}\n", quote(remote_path)?)).await?;
     Ok(())
-}
-
-pub async fn read_remote_text(
-    host: &SshHost,
-    remote_path: &str,
-    max_bytes: usize,
-) -> Result<String, String> {
-    let limit = max_bytes.clamp(1, PREVIEW_LIMIT);
-    let file_name = remote_path.rsplit('/').next().unwrap_or("preview");
-    let safe_name: String = file_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "._-".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let temp_path = std::env::temp_dir().join(format!("ssh-dash-preview-{safe_name}"));
-
-    if let Err(error) = download_file(host, remote_path, &temp_path).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(error);
-    }
-    let read_result = tokio::fs::read(&temp_path).await;
-    let _ = tokio::fs::remove_file(&temp_path).await;
-    let bytes = read_result.map_err(|error| format!("lettura anteprima fallita: {error}"))?;
-
-    if bytes.contains(&0) {
-        return Err("file binario: anteprima testuale non disponibile".to_string());
-    }
-    let end = limit.min(bytes.len());
-    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
 #[cfg(test)]

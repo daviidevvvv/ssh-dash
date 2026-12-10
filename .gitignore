@@ -4,6 +4,7 @@
 *.pdb
 *.png
 !assets/logo.png
+!assets/app-icon.png
 Thumbs.db
 desktop.ini
 .DS_Store

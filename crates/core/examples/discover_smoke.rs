@@ -11,6 +11,6 @@ async fn main() {
     let found = discover_ssh_hosts(subnet_base(ip)).await;
     println!("Host SSH trovati: {}", found.len());
     for host in &found {
-        println!("  {} {}", host.ip, host.banner);
+        println!("  {} {}", host.endpoint.label(), host.banner);
     }
 }
