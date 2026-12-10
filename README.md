@@ -22,6 +22,10 @@ Dashboard desktop nativa (Rust + GPUI Fast) per gli host SSH definiti in ~/.ssh/
 - Accendi e collegati usa Wake-on-LAN e attende fino a 90 secondi che SSH risponda. La scheda da aprire è configurabile per ogni PC in Preferiti.
 - Notifiche Windows quando un host va giu o torna online, e quando disco (>=90%) o memoria (>=95%) superano la soglia (solo al primo attraversamento).
 
+## Confronto PC
+
+La scheda **Confronto PC** allinea gli ultimi 60 cicli di controllo di tutti gli host e usa la stessa scala di latenza TCP per ogni grafico. La fascia colorata sotto il grafico mostra gli esiti SSH, compresi i cicli senza dati. Seleziona un PC per aprire i suoi file, il terminale o le metriche dalle schede in alto.
+
 ## Alias personalizzati
 
 Con Rinomina puoi dare a ogni PC un nome tuo: viene mostrato ovunque, sempre affiancato dal nome originale da ~/.ssh/config. Salvato in ~/.ssh-dash/state.json insieme a MAC noti, tunnel salvati e dimensione della finestra; ~/.ssh/config non viene mai modificato. Campo vuoto = nome originale.

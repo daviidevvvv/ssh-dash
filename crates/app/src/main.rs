@@ -12,6 +12,8 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
+const APP_TITLE: &str = "SSH Dash";
+
 fn main() {
     env_logger::init();
     let args: Vec<String> = std::env::args().collect();
@@ -35,7 +37,7 @@ fn main() {
         #[cfg(windows)]
         let defaults = WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("SSH Dash".into()),
+                title: Some(APP_TITLE.into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -62,6 +64,11 @@ fn main() {
                 log::error!("Impossibile impostare la barra del titolo di Windows: {error}");
             }
             Theme::change(ThemeMode::Dark, Some(window), cx);
+            window.set_window_title(APP_TITLE);
+            #[cfg(windows)]
+            if let Err(error) = native_caption::set_app_icon(window) {
+                log::warn!("Icona di SSH Dash non disponibile: {error}");
+            }
             cx.new(move |cx| {
                 let mut app = SshDashApp::new(window, cx, state_store, state);
                 if !startup_tab.is_empty() {

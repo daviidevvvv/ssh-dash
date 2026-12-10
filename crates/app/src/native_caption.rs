@@ -5,17 +5,51 @@ use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION,
+    GetWindowLongPtrW, GetWindowLongW, LoadImageW, SendMessageW, SetWindowLongW, SetWindowPos,
+    GWLP_HINSTANCE, GWL_STYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_SETICON, WS_CAPTION,
 };
 
-pub(crate) fn enable(window: &Window) -> io::Result<()> {
+fn hwnd(window: &Window) -> io::Result<HWND> {
     let handle = HasWindowHandle::window_handle(window)
         .map_err(|error| io::Error::other(error.to_string()))?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return Err(io::Error::other("handle Win32 non disponibile"));
     };
-    apply(handle.hwnd.get() as HWND)
+    Ok(handle.hwnd.get() as HWND)
+}
+
+pub(crate) fn enable(window: &Window) -> io::Result<()> {
+    apply(hwnd(window)?)
+}
+
+pub(crate) fn set_app_icon(window: &Window) -> io::Result<()> {
+    let hwnd = hwnd(window)?;
+    // Matches the icon group embedded by app.rc. LR_SHARED lets Windows own the handle.
+    const APP_ICON: u16 = 1;
+    // SAFETY: this is our own live window and APP_ICON is a Win32 integer resource ID.
+    unsafe {
+        let instance =
+            GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) as windows_sys::Win32::Foundation::HINSTANCE;
+        if instance.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let icon = LoadImageW(
+            instance,
+            APP_ICON as usize as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        );
+        if icon.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        for kind in [ICON_SMALL, ICON_BIG] {
+            SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
+        }
+    }
+    Ok(())
 }
 
 fn apply(hwnd: HWND) -> io::Result<()> {

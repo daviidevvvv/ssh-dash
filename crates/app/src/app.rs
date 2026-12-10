@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -18,6 +18,7 @@ use ssh_dash_core::{
 use crate::tunnel::{TunnelPoll, TunnelProcess, TunnelSide};
 use crate::wake::{wake_and_wait, WaitResult};
 
+mod comparison;
 mod discovery;
 mod favorites;
 mod history;
@@ -120,6 +121,7 @@ impl HostState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
+    Comparison,
     Files,
     Terminal,
     Metrics,
@@ -217,6 +219,8 @@ pub struct SshDashApp {
     selected: usize,
     scanning: bool,
     scan_generation: u64,
+    scan_cycle: u64,
+    logo: Arc<Image>,
     hosts_loading: bool,
     last_refresh: Option<Instant>,
     ssh_details_open: bool,
@@ -388,6 +392,11 @@ impl SshDashApp {
             selected: 0,
             scanning: false,
             scan_generation: 0,
+            scan_cycle: 0,
+            logo: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../../assets/logo.png").to_vec(),
+            )),
             hosts_loading: false,
             last_refresh: None,
             ssh_details_open: false,
@@ -462,6 +471,8 @@ impl SshDashApp {
             return;
         }
         self.scanning = true;
+        self.scan_cycle += 1;
+        let cycle = self.scan_cycle;
         cx.notify();
 
         let hosts = self.hosts.clone();
@@ -498,7 +509,9 @@ impl SshDashApp {
                     let result_detail = result.detail.clone();
                     let result_mac = result.mac;
                     if let Some(state) = app.states.get_mut(index) {
-                        state.history.record(result.status, result.latency_ms);
+                        state
+                            .history
+                            .record(cycle, result.status, result.latency_ms);
                         state.result = result;
                         state.checked_at = Some(Instant::now());
                     }
@@ -669,7 +682,9 @@ impl SshDashApp {
         self.favorite_form_open = false;
         self.selected = index;
         self.ssh_details_open = false;
-        self.tab = Tab::Overview;
+        if self.tab != Tab::Comparison {
+            self.tab = Tab::Overview;
+        }
         self.rename_open = false;
         self.term_session_generation += 1;
         if let Some(mut session) = self.term_session.take() {
@@ -733,6 +748,7 @@ impl SshDashApp {
         match name {
             "terminal" => self.set_tab(Tab::Terminal, cx),
             "metrics" => self.set_tab(Tab::Metrics, cx),
+            "comparison" => self.set_tab(Tab::Comparison, cx),
             "tunnels" => self.set_tab(Tab::Tunnels, cx),
             "keys" => self.set_tab(Tab::Keys, cx),
             "favorites" => self.set_tab(Tab::Favorites, cx),
@@ -3563,6 +3579,23 @@ impl SshDashApp {
         connection.child(self.rename_button(cx))
     }
 
+    fn tab_navigation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().flex().gap_2().flex_wrap().children(
+            [
+                ("tab-overview", "Panoramica", Tab::Overview),
+                ("tab-comparison", "Confronto PC", Tab::Comparison),
+                ("tab-files", "Browser file", Tab::Files),
+                ("tab-terminal", "Terminale", Tab::Terminal),
+                ("tab-metrics", "Metriche", Tab::Metrics),
+                ("tab-favorites", "Preferiti", Tab::Favorites),
+                ("tab-keys", "Chiavi", Tab::Keys),
+                ("tab-tunnels", "Tunnel", Tab::Tunnels),
+            ]
+            .into_iter()
+            .map(|(id, label, tab)| self.tab_chip(id, label, self.tab == tab, tab, cx)),
+        )
+    }
+
     fn details(&self, cx: &mut Context<Self>) -> AnyElement {
         let scroll_id = if self.tab == Tab::Overview {
             self.discovery.details_scroll_id()
@@ -3570,6 +3603,9 @@ impl SshDashApp {
             "host-details"
         };
         let Some(host) = self.hosts.get(self.selected) else {
+            if self.tab == Tab::Comparison {
+                return self.comparison_view(cx).into_any_element();
+            }
             let message = if self.hosts_loading {
                 "Lettura della configurazione SSH…"
             } else {
@@ -3587,6 +3623,7 @@ impl SshDashApp {
                 .gap_3()
                 .text_sm()
                 .text_color(rgb(MUTED))
+                .child(self.tab_navigation(cx))
                 .child(message.to_string());
             return if self.discovery.open {
                 empty.child(self.discovery_card(cx)).into_any_element()
@@ -3651,63 +3688,10 @@ impl SshDashApp {
                     )
                     .child(pill),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(self.tab_chip(
-                        "tab-overview",
-                        "Panoramica",
-                        self.tab == Tab::Overview,
-                        Tab::Overview,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-files",
-                        "Browser file",
-                        self.tab == Tab::Files,
-                        Tab::Files,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-terminal",
-                        "Terminale",
-                        self.tab == Tab::Terminal,
-                        Tab::Terminal,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-metrics",
-                        "Metriche",
-                        self.tab == Tab::Metrics,
-                        Tab::Metrics,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-favorites",
-                        "Preferiti",
-                        self.tab == Tab::Favorites,
-                        Tab::Favorites,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-keys",
-                        "Chiavi",
-                        self.tab == Tab::Keys,
-                        Tab::Keys,
-                        cx,
-                    ))
-                    .child(self.tab_chip(
-                        "tab-tunnels",
-                        "Tunnel",
-                        self.tab == Tab::Tunnels,
-                        Tab::Tunnels,
-                        cx,
-                    )),
-            );
+            .child(self.tab_navigation(cx));
 
         match self.tab {
+            Tab::Comparison => return self.comparison_view(cx).into_any_element(),
             Tab::Files => {
                 column = column
                     .child(self.compact_status_strip(host, state))
@@ -3882,6 +3866,19 @@ impl SshDashApp {
                     .items_center()
                     .gap_2()
                     .child(
+                        img(self.logo.clone())
+                            .size(px(22.0))
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::APP_TITLE),
+                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(BORDER)))
+                    .child(
                         div()
                             .size(px(7.0))
                             .rounded_full()
@@ -3920,7 +3917,7 @@ impl Render for SshDashApp {
             self.term_lines.drain(..excess);
         }
         let header = self.header(cx);
-        let sidebar = self.sidebar(cx);
+        let sidebar = (self.tab != Tab::Comparison).then(|| self.sidebar(cx));
         let details = self.details(cx);
 
         div()
@@ -3952,7 +3949,7 @@ impl Render for SshDashApp {
                     .flex()
                     .flex_1()
                     .overflow_hidden()
-                    .child(sidebar)
+                    .children(sidebar)
                     .child(details),
             )
     }
