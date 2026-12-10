@@ -1,0 +1,60 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Validate version, test and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.100.1 --profile minimal
+          $metadata = cargo +1.100.1 metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          $package = $metadata.packages | Where-Object name -eq 'ssh-dash'
+          if ($env:GITHUB_REF_NAME -ne "v$($package.version)" -or $package.version -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'The tag must match the stable SSH Dash version in Cargo.toml.'
+          }
+          cargo +1.100.1 test --workspace --locked
+          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p ssh-dash
+          $binary = Join-Path $metadata.target_directory 'x86_64-pc-windows-msvc/release/ssh-dash.exe'
+          New-Item -ItemType Directory -Path release | Out-Null
+          Copy-Item -LiteralPath $binary -Destination 'release/ssh-dash.exe'
+          $hash = (Get-FileHash -LiteralPath 'release/ssh-dash.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ssh-dash.exe" | Set-Content -LiteralPath 'release/SHA256SUMS' -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ssh-dash-windows-x64
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ssh-dash-windows-x64
+          path: release
+      - name: Publish stable GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME release/ssh-dash.exe release/SHA256SUMS --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes --latest --title "SSH Dash $env:GITHUB_REF_NAME"
+          exit $LASTEXITCODE

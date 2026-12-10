@@ -25,6 +25,8 @@ mod discovery;
 mod favorites;
 mod history;
 mod networks;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod updates;
 
 use discovery::DiscoveryPanel;
 use history::ProbeHistory;
@@ -211,6 +213,8 @@ pub struct SshDashApp {
     scan_generation: u64,
     scan_cycle: u64,
     logo: Arc<Image>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    update: crate::updater::Status,
     hosts_loading: bool,
     last_refresh: Option<Instant>,
     ssh_details_open: bool,
@@ -382,6 +386,8 @@ impl SshDashApp {
             states: Vec::new(),
             selected: 0,
             scanning: false,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            update: crate::updater::initial_status(),
             scan_generation: 0,
             scan_cycle: 0,
             logo: Arc::new(Image::from_bytes(
@@ -456,6 +462,8 @@ impl SshDashApp {
         app.reload_hosts(cx);
         app.start_network_watch(cx);
         app.start_auto_refresh(cx);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        app.start_update_checks(cx);
         app
     }
 
@@ -4014,13 +4022,18 @@ impl SshDashApp {
                         )))
                         .child(div().text_xs().text_color(rgb(MUTED)).child(status)),
                 )
-                .child(self.action_button(
-                    "refresh-header",
-                    "Aggiorna",
-                    !self.hosts_loading,
-                    |app, cx| app.refresh_dashboard(cx),
-                    cx,
-                ));
+                .child({
+                    let actions = div().flex().flex_shrink_0().items_center().gap_2();
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    let actions = actions.child(self.update_button(cx));
+                    actions.child(self.action_button(
+                        "refresh-header",
+                        "Aggiorna",
+                        !self.hosts_loading,
+                        |app, cx| app.refresh_dashboard(cx),
+                        cx,
+                    ))
+                });
 
         #[cfg(windows)]
         return content.px_4().py_2().border_b_1().border_color(rgb(BORDER));
@@ -4045,6 +4058,10 @@ impl Render for SshDashApp {
             self.term_lines.drain(..excess);
         }
         let header = self.header(cx);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let update_status = self.update_status();
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let update_status: Option<Div> = None;
         let sidebar = (self.tab != Tab::Comparison).then(|| self.sidebar(cx));
         let details = self.details(cx);
 
@@ -4059,6 +4076,7 @@ impl Render for SshDashApp {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .child(header)
+            .children(update_status)
             .children(
                 self.state_notice
                     .iter()

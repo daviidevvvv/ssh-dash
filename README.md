@@ -105,6 +105,12 @@ Il tema scuro usa i colori del brand kit. Inter veste la GUI e JetBrains Mono i 
 crates/core: parsing config SSH, probe, SFTP batch, esecuzione comandi/metriche, gestione chiavi, WOL, stato persistito (nessuna dipendenza GUI).
 crates/app: interfaccia GPUI (gpui-kit 0.13 con feature gpui-fast).
 
+## Aggiornamenti Windows
+
+SSH Dash per Windows x64 controlla le [release pubbliche su GitHub](https://github.com/daviidevvvv/ssh-dash/releases) all’avvio e periodicamente mentre è aperto. Puoi controllare anche con **Verifica aggiornamenti**. Quando esce una versione stabile più recente, **Aggiorna e riavvia** scarica l’EXE, ne controlla il SHA-256 pubblicato da GitHub e lo sostituisce dopo la chiusura dell’app.
+
+Per pubblicare, aggiorna la versione del workspace e crea il tag corrispondente `vX.Y.Z`. Il workflow Windows verifica il tag, esegue i test e pubblica `ssh-dash.exe` e `SHA256SUMS`. Distribuisci l’EXE in una cartella scrivibile dall’utente per consentire l’aggiornamento.
+
 ## Prossimi passi
 
 - Avvio automatico dei tunnel salvati all'apertura dell'app (oggi: Riavvia manuale).

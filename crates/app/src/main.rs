@@ -6,6 +6,8 @@ mod brand;
 mod native_caption;
 mod network;
 mod tunnel;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod updater;
 mod wake;
 
 use app::SshDashApp;
