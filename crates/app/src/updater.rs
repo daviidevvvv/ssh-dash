@@ -220,14 +220,17 @@ pub(crate) fn install_on_exit(update: &Update) -> Result<()> {
         .collect::<Vec<_>>();
     // Use the OS copy of PowerShell and pass paths as data, outside the script text.
     let system = std::env::var_os("SystemRoot").ok_or("Cartella Windows non disponibile")?;
-    let powershell = Path::new(&system).join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    Command::new(powershell)
+    let powershell = Path::new(&system).join("System32/WindowsPowerShell/v1.0");
+    Command::new(powershell.join("powershell.exe"))
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-EncodedCommand",
             &STANDARD.encode(command),
         ])
+        // PowerShell 7 can export a module path that hides Windows PowerShell's cmdlets.
+        // The helper uses only Windows' bundled modules, so keep its search path explicit.
+        .env("PSModulePath", powershell.join("Modules"))
         .env("SSH_DASH_UPDATE_TARGET", target)
         .env("SSH_DASH_UPDATE_STAGE", stage.path())
         .env("SSH_DASH_UPDATE_DIGEST", &update.digest)
