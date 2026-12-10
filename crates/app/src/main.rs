@@ -1,11 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(windows)]
+mod native_caption;
 mod tunnel;
 mod wake;
 
 use app::SshDashApp;
-use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+#[cfg(not(windows))]
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 fn main() {
@@ -28,6 +32,17 @@ fn main() {
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
 
+        #[cfg(windows)]
+        let defaults = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("SSH Dash".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        #[cfg(not(windows))]
+        let defaults = TitleBar::window_options();
+
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(
                 None,
@@ -38,10 +53,14 @@ fn main() {
                 cx,
             )),
             window_min_size: Some(size(px(820.0), px(520.0))),
-            ..TitleBar::window_options()
+            ..defaults
         };
 
         gpui_kit::open_window(options, cx, move |window, cx| {
+            #[cfg(windows)]
+            if let Err(error) = native_caption::enable(window) {
+                log::error!("Impossibile impostare la barra del titolo di Windows: {error}");
+            }
             Theme::change(ThemeMode::Dark, Some(window), cx);
             cx.new(move |cx| {
                 let mut app = SshDashApp::new(window, cx, state_store, state);

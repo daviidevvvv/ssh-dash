@@ -6532,9 +6532,11 @@ dependencies = [
  "gpui-kit",
  "log",
  "notify-rust",
+ "raw-window-handle",
  "rfd",
  "ssh-dash-core",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
