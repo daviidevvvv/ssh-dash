@@ -13,15 +13,13 @@ use ssh_dash_core::{
     StateStore, TunnelDef, WakeDestination,
 };
 
-use ssh_dash_core::{
-    append_host_to_config, discover_ssh_hosts, known_host_entries, local_ipv4, subnet_base,
-    DiscoveredHost, SshEndpoint,
-};
-
 use crate::tunnel::{TunnelPoll, TunnelProcess, TunnelSide};
 use crate::wake::{wake_and_wait, WaitResult};
 
+mod discovery;
 mod favorites;
+
+use discovery::DiscoveryPanel;
 
 const TCP_TIMEOUT: Duration = Duration::from_millis(2500);
 
@@ -260,15 +258,7 @@ pub struct SshDashApp {
     keys_generation: u64,
     selected_key: Option<usize>,
     key_name_input: Entity<InputState>,
-    discovery_open: bool,
-    discovery_loading: bool,
-    discovery_scanned: bool,
-    discovery_importing: bool,
-    discovered: Vec<DiscoveredHost>,
-    known_imports: Vec<SshEndpoint>,
-    discovery_error: Option<String>,
-    disc_subnet: String,
-    disc_user_input: Entity<InputState>,
+    discovery: DiscoveryPanel,
     toast_cooldown: std::collections::HashMap<String, Instant>,
     tab: Tab,
     files_path: String,
@@ -364,8 +354,7 @@ impl SshDashApp {
         key_name_input.update(cx, |input, cx| {
             input.set_value("id_ed25519_ssh-dash", window, cx)
         });
-        let disc_user_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Utente SSH remoto (opzionale)"));
+        let discovery = DiscoveryPanel::new(window, cx);
         let restored_tunnels: Vec<TunnelEntry> = persisted
             .tunnels
             .iter()
@@ -438,15 +427,7 @@ impl SshDashApp {
             keys_generation: 0,
             selected_key: None,
             key_name_input,
-            discovery_open: false,
-            discovery_loading: false,
-            discovery_scanned: false,
-            discovery_importing: false,
-            discovered: Vec::new(),
-            known_imports: Vec::new(),
-            discovery_error: None,
-            disc_subnet: String::new(),
-            disc_user_input,
+            discovery,
             toast_cooldown: std::collections::HashMap::new(),
             tab: Tab::Overview,
             files_path: String::new(),
@@ -3014,16 +2995,8 @@ impl SshDashApp {
             ))
     }
 
-    fn compute_known_imports(&self) -> Vec<SshEndpoint> {
-        known_host_entries()
-            .into_iter()
-            .filter(|entry| !entry.is_configured(&self.hosts))
-            .filter(|entry| !self.discovered.iter().any(|found| &found.endpoint == entry))
-            .collect()
-    }
-
     fn reload_hosts(&mut self, cx: &mut Context<Self>) {
-        if self.hosts_loading || self.discovery_importing {
+        if self.hosts_loading || self.discovery.importing {
             return;
         }
         self.hosts_loading = true;
@@ -3087,302 +3060,9 @@ impl SshDashApp {
         }
         self.scan_generation += 1;
         self.scanning = false;
-        self.known_imports = self.compute_known_imports();
+        self.refresh_known_imports();
         self.start_scan(cx);
         cx.notify();
-    }
-
-    fn open_discovery(&mut self, cx: &mut Context<Self>) {
-        self.discovery_open = true;
-        self.known_imports = self.compute_known_imports();
-        if let Some(ip) = local_ipv4() {
-            self.disc_subnet = format!("{}/24", subnet_base(ip));
-        }
-        cx.notify();
-    }
-
-    pub fn open_discovery_at_startup(&mut self, cx: &mut Context<Self>) {
-        self.open_discovery(cx);
-        self.start_discovery_scan(cx);
-    }
-
-    fn close_discovery(&mut self, cx: &mut Context<Self>) {
-        self.discovery_open = false;
-        cx.notify();
-    }
-
-    fn start_discovery_scan(&mut self, cx: &mut Context<Self>) {
-        if self.discovery_loading {
-            return;
-        }
-        let Some(ip) = local_ipv4() else {
-            self.discovery_error = Some("IP locale non determinabile".to_string());
-            cx.notify();
-            return;
-        };
-        let base = subnet_base(ip);
-        self.disc_subnet = format!("{base}/24");
-        self.discovery_loading = true;
-        self.discovery_scanned = false;
-        self.discovery_error = None;
-        self.discovered.clear();
-        cx.notify();
-
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<DiscoveredHost>>();
-        runtime().spawn(async move {
-            let found = discover_ssh_hosts(base).await;
-            let _ = sender.send(found);
-        });
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            if let Some(found) = receiver.recv().await {
-                let _ = this.update(cx, |app, cx| {
-                    app.discovery_loading = false;
-                    app.discovery_scanned = true;
-                    app.discovered = found;
-                    app.known_imports = app.compute_known_imports();
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn add_discovered_host_from(&mut self, endpoint: SshEndpoint, cx: &mut Context<Self>) {
-        if self.discovery_importing || self.hosts_loading {
-            return;
-        }
-        self.discovery_importing = true;
-        self.discovery_error = None;
-        let user = self.disc_user_input.read(cx).value().trim().to_string();
-        let task = runtime().spawn(async move {
-            let result = append_host_to_config(&endpoint, &user).await;
-            (endpoint, result)
-        });
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |app, cx| {
-                app.discovery_importing = false;
-                match result {
-                    Ok((endpoint, Ok(imported))) => {
-                        let backup = if imported.backup.is_some() {
-                            " · backup salvato"
-                        } else {
-                            ""
-                        };
-                        app.notice = Some(format!(
-                            "{} ({}) aggiunto{backup}",
-                            imported.alias,
-                            endpoint.label()
-                        ));
-                        app.reload_hosts(cx);
-                    }
-                    Ok((_, Err(error))) => app.discovery_error = Some(error),
-                    Err(error) => app.discovery_error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn discovered_row(&self, found: &DiscoveredHost, cx: &mut Context<Self>) -> impl IntoElement {
-        let endpoint = found.endpoint.clone();
-        let label = endpoint.label();
-        let in_config = endpoint.is_configured(&self.hosts);
-        div()
-            .id(format!("disc-row-{label}"))
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_2()
-            .rounded_md()
-            .bg(rgb(0x10131a))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(div().text_sm().truncate().child(label.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .truncate()
-                            .child(found.banner.clone()),
-                    ),
-            )
-            .child(if in_config {
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("in config")
-                    .into_any_element()
-            } else {
-                self.action_button(
-                    format!("disc-add-{label}"),
-                    "Aggiungi",
-                    !self.discovery_importing && !self.hosts_loading,
-                    move |app, cx| app.add_discovered_host_from(endpoint.clone(), cx),
-                    cx,
-                )
-                .into_any_element()
-            })
-    }
-
-    fn discovery_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(MUTED))
-                            .child("SCOPRI HOST"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(self.action_button(
-                                "disc-scan",
-                                "Scansiona rete locale",
-                                !self.discovery_loading,
-                                |app, cx| app.start_discovery_scan(cx),
-                                cx,
-                            ))
-                            .child(self.action_button(
-                                "disc-close",
-                                "Chiudi",
-                                true,
-                                |app, cx| app.close_discovery(cx),
-                                cx,
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Utente remoto"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.disc_user_input)),
-                    ),
-            );
-
-        let status_text = if self.discovery_loading {
-            format!("scansione {} sulla porta 22 in corso…", self.disc_subnet)
-        } else if !self.discovery_scanned {
-            "Nessuna scansione eseguita: premi Scansiona rete locale.".to_string()
-        } else {
-            format!(
-                "{} host SSH trovati in {}",
-                self.discovered.len(),
-                self.disc_subnet
-            )
-        };
-        card = card.child(div().text_xs().text_color(rgb(MUTED)).child(status_text));
-
-        if let Some(error) = &self.discovery_error {
-            card = card.child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgb(0x2a1416))
-                    .border_1()
-                    .border_color(rgb(0x5b2226))
-                    .text_xs()
-                    .text_color(rgb(0xf3a3a3))
-                    .child(error.clone()),
-            );
-        }
-
-        if !self.known_imports.is_empty() {
-            let known_rows: Vec<_> = self
-                .known_imports
-                .iter()
-                .map(|endpoint| {
-                    let found = DiscoveredHost {
-                        endpoint: endpoint.clone(),
-                        banner: "da known_hosts".to_string(),
-                    };
-                    self.discovered_row(&found, cx)
-                })
-                .collect();
-            card = card
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(MUTED))
-                        .child("IN known_hosts, NON IN CONFIG"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .overflow_hidden()
-                        .children(known_rows),
-                );
-        }
-
-        if !self.discovered.is_empty() {
-            let rows: Vec<_> = self
-                .discovered
-                .iter()
-                .map(|found| self.discovered_row(found, cx))
-                .collect();
-            card = card
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(MUTED))
-                        .child("TROVATI IN RETE"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .overflow_hidden()
-                        .children(rows),
-                );
-        }
-
-        card.child(
-            div()
-                .text_xs()
-                .text_color(rgb(MUTED))
-                .child("Aggiungi scrive un blocco Host in ~/.ssh/config (con backup datato) e ricarica la lista."),
-        )
     }
 
     fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3745,6 +3425,11 @@ impl SshDashApp {
     }
 
     fn details(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scroll_id = if self.tab == Tab::Overview {
+            self.discovery.details_scroll_id()
+        } else {
+            "host-details"
+        };
         let Some(host) = self.hosts.get(self.selected) else {
             let message = if self.hosts_loading {
                 "Lettura della configurazione SSH…"
@@ -3757,12 +3442,14 @@ impl SshDashApp {
                 .flex()
                 .flex_col()
                 .flex_1()
+                .overflow_y_scrollbar()
+                .id(scroll_id)
                 .p_4()
                 .gap_3()
                 .text_sm()
                 .text_color(rgb(MUTED))
                 .child(message.to_string());
-            return if self.discovery_open {
+            return if self.discovery.open {
                 empty.child(self.discovery_card(cx)).into_any_element()
             } else {
                 empty
@@ -4042,10 +3729,10 @@ impl SshDashApp {
                             .child(notice.clone()),
                     );
                 }
-                column = column.child(connection).child(measurement);
-                if self.discovery_open {
+                if self.discovery.open {
                     column = column.child(self.discovery_card(cx));
                 }
+                column = column.child(connection).child(measurement);
                 if let Some(detail) = &state.result.detail {
                     column = column.child(
                         div()
@@ -4072,6 +3759,7 @@ impl SshDashApp {
             .flex_1()
             .h_full()
             .overflow_y_scrollbar()
+            .id(scroll_id)
             .p_5()
             .child(column)
             .into_any_element()

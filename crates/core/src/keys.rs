@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use tokio::process::Command;
 
-use crate::config::{home_dir, SshHost};
+use crate::config::{client_command, home_dir, SshHost};
 use crate::remote::{powershell_encoded_command, run_remote_command};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +115,7 @@ pub async fn install_public_key(host: &SshHost, public_key: &str) -> Result<(), 
 }
 
 async fn fingerprint_of(public_path: &std::path::Path) -> String {
-    let output = Command::new("ssh-keygen")
+    let output = Command::from(client_command("ssh-keygen"))
         .arg("-lf")
         .arg(public_path)
         .stdout(std::process::Stdio::piped())

@@ -1,4 +1,4 @@
-use std::io::{Read as _, Seek as _, Write as _};
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,13 @@ pub struct SshEndpoint {
 }
 
 impl SshEndpoint {
-    fn new(host: &str, port: u16) -> Option<Self> {
+    /// Accetta un indirizzo IP o nome DNS e una porta, anche con IPv6 tra parentesi.
+    pub fn new(host: &str, port: u16) -> Option<Self> {
+        let host = host.trim();
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
         if host.is_empty() || port == 0 {
             return None;
         }
@@ -113,35 +119,44 @@ async fn read_banner(reader: impl tokio::io::AsyncRead + Unpin) -> Option<String
     None
 }
 
-async fn probe_one(ip: Ipv4Addr) -> Option<DiscoveredHost> {
-    let stream = tokio::time::timeout(Duration::from_millis(450), TcpStream::connect((ip, 22)))
-        .await
-        .ok()?
-        .ok()?;
-    let banner = tokio::time::timeout(Duration::from_millis(700), read_banner(stream))
+/// Controlla solo il banner del servizio SSH, senza autenticarsi.
+pub async fn probe_ssh_endpoint(endpoint: SshEndpoint) -> Option<DiscoveredHost> {
+    let stream = tokio::time::timeout(
+        Duration::from_millis(750),
+        TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let banner = tokio::time::timeout(Duration::from_millis(900), read_banner(stream))
         .await
         .ok()??;
-    Some(DiscoveredHost {
-        endpoint: SshEndpoint {
-            host: ip.to_string(),
-            port: 22,
-        },
-        banner,
-    })
+    Some(DiscoveredHost { endpoint, banner })
 }
 
-/// Scansiona la sottorete /24 con base 0 (es. 192.0.2.0) sulla porta 22.
+/// Controlla la porta 22 della sola sottorete IPv4 /24 selezionata.
 pub async fn discover_ssh_hosts(base: Ipv4Addr) -> Vec<DiscoveredHost> {
-    let octets = base.octets();
+    const PARALLEL_PROBES: usize = 32;
+    let [a, b, c, _] = base.octets();
+    let mut addresses = 1..=254u8;
     let mut tasks = tokio::task::JoinSet::new();
-    for last in 1..=254u8 {
-        let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], last);
-        tasks.spawn(async move { probe_one(ip).await.map(|host| (last, host)) });
+    let probe = move |last| async move {
+        let endpoint = SshEndpoint {
+            host: Ipv4Addr::new(a, b, c, last).to_string(),
+            port: 22,
+        };
+        probe_ssh_endpoint(endpoint).await.map(|host| (last, host))
+    };
+    for last in addresses.by_ref().take(PARALLEL_PROBES) {
+        tasks.spawn(probe(last));
     }
     let mut found = Vec::new();
     while let Some(result) = tasks.join_next().await {
         if let Ok(Some(item)) = result {
             found.push(item);
+        }
+        if let Some(last) = addresses.next() {
+            tasks.spawn(probe(last));
         }
     }
     found.sort_unstable_by_key(|(last, _)| *last);
@@ -177,16 +192,49 @@ pub fn known_host_entries() -> Vec<SshEndpoint> {
         .unwrap_or_default()
 }
 
-fn config_block_for(alias: &str, endpoint: &SshEndpoint, user: &str) -> String {
+fn config_block_for(
+    alias: &str,
+    endpoint: &SshEndpoint,
+    user: &str,
+    identity: Option<&str>,
+) -> String {
     let mut block = format!(
-        "\nHost {alias}\n    HostName {}\n    Port {}\n",
+        "Host {alias}\n    HostName {}\n    Port {}\n",
         endpoint.host, endpoint.port
     );
     if !user.is_empty() {
-        block.push_str(&format!("    User {user}\n"));
+        block.push_str(&format!("    User \"{user}\"\n"));
+    }
+    if let Some(identity) = identity {
+        block.push_str(&format!(
+            "    IdentityFile \"{identity}\"\n    IdentitiesOnly yes\n"
+        ));
     }
     block.push_str("    ServerAliveInterval 30\n    ServerAliveCountMax 3\n");
     block
+}
+
+fn identity_option(path: &Path) -> Result<String, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| "Percorso della chiave non valido".to_string())?;
+    if !path.is_absolute()
+        || !path.is_file()
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pub"))
+    {
+        return Err("Scegli un file di chiave privata esistente".into());
+    }
+    if raw.chars().any(|c| c.is_control() || c == '"')
+        || raw.contains("\x24{")
+        || raw.ends_with('\\')
+    {
+        return Err("Il percorso della chiave contiene caratteri non supportati".into());
+    }
+    #[cfg(windows)]
+    let raw = raw.replace('\\', "/");
+    Ok(raw.replace('%', "%%"))
 }
 
 #[derive(Debug)]
@@ -195,27 +243,27 @@ pub struct ImportedHost {
     pub backup: Option<PathBuf>,
 }
 
-pub async fn append_host_to_config(
+pub async fn import_discovered_host(
     endpoint: &SshEndpoint,
     user: &str,
+    identity: Option<&Path>,
 ) -> Result<ImportedHost, String> {
     let path = ssh_config_path().ok_or_else(|| "Home dell'utente non disponibile".to_string())?;
-    import_host(&path, endpoint, user, false).await
+    import_host(&path, endpoint, user, identity, false).await
 }
 
 async fn import_host(
     path: &Path,
     endpoint: &SshEndpoint,
     user: &str,
+    identity: Option<&Path>,
     explicit_path: bool,
 ) -> Result<ImportedHost, String> {
     let user = user.trim();
-    if !user
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b".@_-\\".contains(&c))
-    {
-        return Err("Nome utente SSH non valido".to_string());
+    if user.chars().any(|c| c.is_control() || c == '"') || user.ends_with('\\') {
+        return Err("Nome utente SSH non valido".into());
     }
+    let identity = identity.map(identity_option).transpose()?;
     let original = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -240,82 +288,86 @@ async fn import_host(
         }
         alias = format!("{base_alias}-{suffix}");
     }
-    let block = config_block_for(&alias, endpoint, user);
+    let block = config_block_for(&alias, endpoint, user, identity.as_deref());
+    // OpenSSH usa il primo valore: utente e chiave devono precedere gli eventuali default.
+    // Host * riapre il contesto globale prima delle direttive originali.
+    let contents = if config.is_empty() {
+        block
+    } else {
+        format!("{block}\nHost *\n{config}")
+    };
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("creazione cartella SSH fallita: {error}"))?;
-    }
-    let draft_path =
-        path.with_file_name(format!(".config-ssh-dash-{}-{stamp}", std::process::id()));
-    write_new(&draft_path, format!("{config}{block}").as_bytes())
-        .map_err(|error| format!("validazione del config SSH fallita: {error}"))?;
-    let draft = Draft(draft_path);
-    let resolved = resolve_profile(&alias, Some(&draft.0)).await?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Cartella SSH non disponibile".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("creazione cartella SSH fallita: {error}"))?;
+    let mut draft = tempfile::Builder::new()
+        .prefix(".config-ssh-dash-")
+        .tempfile_in(parent)
+        .map_err(|error| format!("creazione profilo SSH di prova fallita: {error}"))?;
+    draft
+        .write_all(contents.as_bytes())
+        .and_then(|_| draft.as_file().sync_all())
+        .map_err(|error| format!("scrittura profilo SSH di prova fallita: {error}"))?;
+    let draft = draft.into_temp_path();
+    let resolved = resolve_profile(&alias, Some(&draft)).await?;
     if !resolved.is_direct()
         || SshEndpoint::new(&resolved.host_name, resolved.port).as_ref() != Some(endpoint)
         || (!user.is_empty() && resolved.user.as_deref() != Some(user))
+        || identity.as_ref().is_some_and(|identity| {
+            !resolved.identities_only
+                || resolved.identity_file.as_deref() != Some(Path::new(identity))
+        })
     {
         return Err(
-            "Le regole del config SSH cambiano la destinazione o l'utente di questo host"
-                .to_string(),
+            "Le regole del config SSH cambiano la destinazione, l’utente o la chiave scelti".into(),
         );
     }
 
+    // Il lock è separato perché Windows non consente di sostituire un file bloccato.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name(".config-ssh-dash.lock"))
+        .map_err(|error| format!("apertura del lock SSH fallita: {error}"))?;
+    lock.try_lock()
+        .map_err(|error| format!("config SSH in uso: {error}"))?;
     let backup = match original {
         Some(original) => {
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(|error| format!("apertura del config SSH fallita: {error}"))?;
-            file.try_lock()
-                .map_err(|error| format!("config SSH in uso: {error}"))?;
-            let mut current = Vec::new();
-            file.read_to_end(&mut current)
+            let current = std::fs::read(path)
                 .map_err(|error| format!("rilettura del config SSH fallita: {error}"))?;
             if current != original.as_bytes() {
-                return Err("Il config SSH è cambiato durante l'importazione. Riprova.".to_string());
+                return Err("Il config SSH è cambiato durante l’importazione. Riprova.".into());
             }
             let backup = path.with_file_name(format!("config-backup-{stamp}"));
             write_new(&backup, &current)
                 .map_err(|error| format!("backup del config SSH fallito: {error}"))?;
-            if let Err(error) = file
-                .seek(std::io::SeekFrom::End(0))
-                .and_then(|_| file.write_all(block.as_bytes()))
-                .and_then(|_| file.sync_all())
-            {
-                let restored = file
-                    .set_len(current.len() as u64)
-                    .and_then(|_| file.sync_all());
-                return Err(match restored {
-                    Ok(()) => format!("scrittura del config SSH fallita: {error}"),
-                    Err(restore_error) => format!(
-                        "scrittura del config SSH fallita: {error}. Ripristino fallito: {restore_error}. Backup: {}",
-                        backup.display()
-                    ),
-                });
-            }
+            std::fs::set_permissions(
+                &draft,
+                std::fs::metadata(path)
+                    .map_err(|error| error.to_string())?
+                    .permissions(),
+            )
+            .map_err(|error| format!("permessi del config SSH non applicati: {error}"))?;
+            draft.persist(path).map_err(|error| {
+                format!("aggiornamento del config SSH fallito: {}", error.error)
+            })?;
             Some(backup)
         }
         None => {
-            write_new(path, block.as_bytes())
-                .map_err(|error| format!("creazione del config SSH fallita: {error}"))?;
+            draft
+                .persist_noclobber(path)
+                .map_err(|error| format!("creazione del config SSH fallita: {}", error.error))?;
             None
         }
     };
     Ok(ImportedHost { alias, backup })
-}
-
-struct Draft(PathBuf);
-
-impl Drop for Draft {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 fn write_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -388,50 +440,80 @@ mod tests {
         let b = SshEndpoint::new("192.0.3.9", 22).unwrap();
         assert_eq!(a.generated_alias(), "discovered-192-0-2-9-2200");
         assert_ne!(a.generated_alias(), b.generated_alias());
-        assert!(config_block_for(&a.generated_alias(), &a, "example")
-            .contains("Port 2200\n    User example"));
+        assert!(config_block_for(&a.generated_alias(), &a, "example", None)
+            .contains("Port 2200\n    User \"example\""));
     }
 
     #[tokio::test]
-    async fn imports_once_preserving_port_and_config_backup() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("ssh-dash-test-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("config");
+    async fn imports_user_and_key_before_defaults_and_preserves_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
         let text = concat!(
-            "Host office reception\n    HostName 192.0.2.10\n    User operator\n",
-            "Host family family-desktop\n    HostName 192.0.2.20\n    User operator\n",
-            "Host office-desktop office-lan\n    HostName 192.0.2.10\n    User operator\n",
-            "Host *\n    IdentityFile ~/.ssh/example-test-key\n"
+            "Host *\n    User fallback\n    IdentitiesOnly no\n    IdentityFile ~/.ssh/example-default-key\n",
+            "Host office reception\n    HostName 192.0.2.10\n",
+            "Host family family-desktop\n    HostName 192.0.2.20\n",
+            "Host office-desktop office-lan\n    HostName 192.0.2.10\n"
         );
         write_new(&path, text.as_bytes()).unwrap();
+        let key = dir.path().join("identity with spaces");
+        write_new(&key, b"fixture file without private material").unwrap();
         let hosts = crate::config::load_profiles(&path, true).await.unwrap();
         assert_eq!(hosts.len(), 2);
         assert!(hosts[0].has_alias("office-lan"));
         assert_eq!(hosts[1].alternate_aliases(), ["family-desktop"]);
 
         let endpoint = SshEndpoint::new("192.0.2.10", 2222).unwrap();
-        let result = import_host(&path, &endpoint, "operator", true)
+        let result = import_host(&path, &endpoint, "operator", Some(&key), true)
             .await
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(result.backup.unwrap()).unwrap(),
             text
         );
-        let hosts = crate::config::load_profiles(&path, true).await.unwrap();
-        assert!(endpoint.is_configured(&hosts));
-        assert_eq!(hosts.last().unwrap().alias, result.alias);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.ends_with(text));
+        let imported = resolve_profile(&result.alias, Some(&path)).await.unwrap();
+        assert_eq!(imported.user.as_deref(), Some("operator"));
+        assert_eq!(imported.port, 2222);
+        assert_eq!(
+            imported.identity_file.as_deref(),
+            Some(Path::new(&identity_option(&key).unwrap()))
+        );
+        assert!(imported.identities_only);
+        let office = resolve_profile("office", Some(&path)).await.unwrap();
+        assert_eq!(office.user.as_deref(), Some("fallback"));
+        assert!(!office.identities_only);
 
-        let after = std::fs::read(&path).unwrap();
-        assert!(import_host(&path, &endpoint, "operator", true)
+        assert!(import_host(&path, &endpoint, "operator", Some(&key), true)
             .await
             .is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), after);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn probes_an_explicit_port_and_accepts_only_ssh() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint =
+            SshEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        for banner in [
+            b"HTTP/1.1 200 OK\r\n".as_slice(),
+            b"SSH-2.0-Fixture\r\n".as_slice(),
+        ] {
+            let (found, ()) = tokio::join!(probe_ssh_endpoint(endpoint.clone()), async {
+                let (mut client, _) = listener.accept().await.unwrap();
+                client.write_all(banner).await.unwrap();
+            });
+            assert_eq!(found.is_some(), banner.starts_with(b"SSH-"));
+        }
+    }
+
+    #[test]
+    fn refuses_public_files_for_the_private_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("example.PUB");
+        write_new(&key, b"fixture").unwrap();
+        assert!(identity_option(&key).is_err());
     }
 
     #[test]

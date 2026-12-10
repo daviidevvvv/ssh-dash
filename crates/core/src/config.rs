@@ -15,6 +15,7 @@ pub struct SshHost {
     alternate_aliases: Vec<String>,
     options: Option<String>,
     proxied: bool,
+    pub(crate) identities_only: bool,
     pub config_error: Option<String>,
 }
 
@@ -65,6 +66,7 @@ impl SshHost {
             alternate_aliases: Vec::new(),
             options: None,
             proxied: false,
+            identities_only: false,
             config_error: Some(error),
         }
     }
@@ -219,6 +221,7 @@ fn parse_profile(alias: &str, output: &str) -> Result<SshHost, String> {
     let mut user = None;
     let mut port = None;
     let mut proxied = false;
+    let mut identities_only = false;
     let mut identity_file = None;
     let mut options = String::new();
     for line in output.lines() {
@@ -229,6 +232,7 @@ fn parse_profile(alias: &str, output: &str) -> Result<SshHost, String> {
             "host" => continue, // l'alias richiesto, non un'opzione di connessione
             "hostname" => host_name = Some(value.to_string()),
             "user" => user = Some(value.to_string()),
+            "identitiesonly" => identities_only = value == "yes",
             "identityfile" if identity_file.is_none() => identity_file = Some(PathBuf::from(value)),
             "port" => port = value.parse::<u16>().ok().filter(|&port| port != 0),
             "proxycommand" | "proxyjump" if !value.eq_ignore_ascii_case("none") => proxied = true,
@@ -249,6 +253,7 @@ fn parse_profile(alias: &str, output: &str) -> Result<SshHost, String> {
         alternate_aliases: Vec::new(),
         options: Some(options),
         proxied,
+        identities_only,
         config_error: None,
     })
 }
