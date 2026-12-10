@@ -44,6 +44,81 @@ pub struct HostPreferences {
     pub favorites: Vec<Favorite>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkGroups {
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    assignments: BTreeMap<String, String>,
+}
+
+impl NetworkGroups {
+    pub fn current(&self, network_id: &str) -> Option<&str> {
+        self.profiles.iter().find_map(|(name, ids)| {
+            ids.iter()
+                .any(|id| id == network_id)
+                .then_some(name.as_str())
+        })
+    }
+
+    pub fn group(&self, alias: &str, alternates: &[String]) -> Option<&str> {
+        self.assignments
+            .get(alias)
+            .or_else(|| {
+                alternates
+                    .iter()
+                    .find_map(|alias| self.assignments.get(alias))
+            })
+            .map(String::as_str)
+            .filter(|name| self.profiles.contains_key(*name))
+    }
+
+    pub fn assign(&mut self, alias: &str, alternates: &[String], group: Option<&str>) {
+        for alias in alternates {
+            self.assignments.remove(alias);
+        }
+        if let Some(group) = group {
+            self.assignments.insert(alias.to_owned(), group.to_owned());
+        } else {
+            self.assignments.remove(alias);
+        }
+    }
+
+    pub fn reachable(&self, alias: &str, alternates: &[String], active: Option<&str>) -> bool {
+        self.group(alias, alternates)
+            .is_none_or(|group| Some(group) == active)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn groups_survive_reload_and_only_allow_the_bound_network() {
+    let mut state: PersistedState = serde_json::from_str("{}").unwrap();
+    assert!(state.networks.reachable("legacy", &[], None));
+    state
+        .networks
+        .profiles
+        .insert("Casa".into(), vec!["home-profile".into()]);
+    state
+        .networks
+        .profiles
+        .insert("Azienda".into(), vec!["office-profile".into()]);
+    state.networks.assign("old-alias", &[], Some("Azienda"));
+    let mut reloaded: PersistedState =
+        serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    let alternate = ["old-alias".into()];
+    let groups = &mut reloaded.networks;
+    assert_eq!(groups.current("home-profile"), Some("Casa"));
+    assert_eq!(groups.group("canonical", &alternate), Some("Azienda"));
+    assert!(!groups.reachable("canonical", &alternate, groups.current("home-profile")));
+    assert!(!groups.reachable("canonical", &alternate, None));
+    assert!(groups.reachable("canonical", &alternate, groups.current("office-profile")));
+    groups.assign("canonical", &alternate, Some("Casa"));
+    assert!(groups.reachable("canonical", &alternate, Some("Casa")));
+    groups.assign("canonical", &alternate, None);
+    assert!(groups.reachable("canonical", &alternate, None));
+}
+
 /// Stato locale persistente dell'app: alias personalizzati, MAC noti,
 /// dimensione finestra. Salvato in ~/.ssh-dash/state.json, mai nel config SSH.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -56,6 +131,8 @@ pub struct PersistedState {
     pub tunnels: Vec<TunnelDef>,
     #[serde(default)]
     pub host_preferences: BTreeMap<String, HostPreferences>,
+    #[serde(default)]
+    pub networks: NetworkGroups,
     #[serde(default)]
     pub refresh_secs: Option<u64>,
     #[serde(default)]

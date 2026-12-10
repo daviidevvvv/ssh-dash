@@ -10,12 +10,14 @@ use super::*;
 struct ImportDraft {
     endpoint: SshEndpoint,
     identity: Option<PathBuf>,
+    network_id: Option<String>,
 }
 
 pub(super) struct DiscoveryPanel {
     pub(super) open: bool,
     pub(super) importing: bool,
     scanning: bool,
+    generation: u64,
     subnet: Option<String>,
     devices: Vec<DiscoveredHost>,
     manual: Option<DiscoveredHost>,
@@ -38,6 +40,7 @@ impl DiscoveryPanel {
             open: false,
             importing: false,
             scanning: false,
+            generation: 0,
             subnet: None,
             devices: Vec::new(),
             manual: None,
@@ -59,6 +62,19 @@ impl DiscoveryPanel {
         }
     }
 
+    pub(super) fn network_changed(&mut self) {
+        self.generation += 1;
+        self.scanning = false;
+        self.manual_check = false;
+        self.subnet = None;
+        self.devices.clear();
+        self.manual = None;
+        self.draft = None;
+        self.error = self
+            .open
+            .then(|| "La rete è cambiata. Avvia una nuova ricerca.".into());
+    }
+
     fn found(&self) -> impl Iterator<Item = &DiscoveredHost> {
         self.manual
             .iter()
@@ -73,6 +89,25 @@ impl DiscoveryPanel {
 }
 
 impl SshDashApp {
+    fn discovery_group(&self, endpoint: &SshEndpoint) -> Option<&str> {
+        let local = self.network.current.as_ref()?.ip;
+        if subnet_base(local) == subnet_base(endpoint.ipv4()?) {
+            self.active_network_group()
+        } else {
+            None
+        }
+    }
+
+    fn discovery_configured(&self, endpoint: &SshEndpoint) -> bool {
+        let group = self.discovery_group(endpoint);
+        self.hosts.iter().any(|host| {
+            endpoint.matches_profile(host)
+                && (group.is_none()
+                    || self.host_network(host).is_none()
+                    || self.host_network(host) == group)
+        })
+    }
+
     pub(super) fn refresh_known_imports(&mut self) {
         self.discovery.known = known_host_entries()
             .into_iter()
@@ -107,11 +142,17 @@ impl SshDashApp {
         cx.notify();
     }
 
-    fn start_discovery_scan(&mut self, cx: &mut Context<Self>) {
-        if self.discovery.scanning || self.discovery.importing {
+    pub(super) fn start_discovery_scan(&mut self, cx: &mut Context<Self>) {
+        if !self.network.checked || self.discovery.scanning || self.discovery.importing {
             return;
         }
-        let Some(ip) = local_ipv4() else {
+        let Some(ip) = self
+            .network
+            .current
+            .as_ref()
+            .map(|network| network.ip)
+            .or_else(local_ipv4)
+        else {
             self.discovery.error = Some(
                 "Rete locale non disponibile. Puoi controllare un indirizzo direttamente.".into(),
             );
@@ -123,10 +164,14 @@ impl SshDashApp {
         self.discovery.subnet = Some(format!("{base}/24"));
         self.discovery.error = None;
         cx.notify();
+        let generation = self.discovery.generation;
         let task = runtime().spawn(discover_ssh_hosts(base));
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                if app.discovery.generation != generation {
+                    return;
+                }
                 app.discovery.scanning = false;
                 match result {
                     Ok(devices) => {
@@ -164,11 +209,15 @@ impl SshDashApp {
         self.discovery.manual = None;
         self.discovery.error = None;
         let label = endpoint.label();
+        let generation = self.discovery.generation;
         let task = runtime().spawn(probe_ssh_endpoint(endpoint));
         cx.notify();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                if app.discovery.generation != generation {
+                    return;
+                }
                 app.discovery.manual_check = false;
                 match result {
                     Ok(Some(device)) => app.discovery.manual = Some(device),
@@ -193,12 +242,18 @@ impl SshDashApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hosts_loading || self.discovery.importing || endpoint.is_configured(&self.hosts) {
+        if self.hosts_loading || self.discovery.importing || self.discovery_configured(&endpoint) {
             return;
         }
+        let network_id = self
+            .network
+            .current
+            .as_ref()
+            .map(|network| network.id.clone());
         self.discovery.draft = Some(ImportDraft {
             endpoint,
             identity: None,
+            network_id,
         });
         self.discovery.error = None;
         self.discovery.user.update(cx, |input, cx| {
@@ -241,20 +296,54 @@ impl SshDashApp {
         };
         let endpoint = draft.endpoint.clone();
         let identity = draft.identity.clone();
+        let group = self.discovery_group(&endpoint).map(str::to_owned);
+        let network_id = draft.network_id.clone();
+        let other_network_aliases: Vec<_> = self
+            .hosts
+            .iter()
+            .filter(|host| {
+                group.is_some()
+                    && self
+                        .host_network(host)
+                        .is_some_and(|host_group| Some(host_group) != group.as_deref())
+            })
+            .map(|host| host.alias.clone())
+            .collect();
         let user = self.discovery.user.read(cx).value().trim().to_string();
         self.discovery.importing = true;
         self.discovery.error = None;
         let task = runtime().spawn(async move {
-            let result = import_discovered_host(&endpoint, &user, identity.as_deref()).await;
-            (endpoint, result)
+            let current = tokio::task::spawn_blocking(crate::network::detect)
+                .await
+                .ok()
+                .flatten()
+                .map(|network| network.id);
+            let result = if current != network_id {
+                Err("La rete è cambiata. Ripeti la ricerca prima di salvare.".into())
+            } else {
+                import_discovered_host(
+                    &endpoint,
+                    &user,
+                    identity.as_deref(),
+                    &other_network_aliases,
+                )
+                .await
+            };
+            (endpoint, result, group)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.discovery.importing = false;
                 match result {
-                    Ok((endpoint, Ok(imported))) => {
+                    Ok((endpoint, Ok(imported), group)) => {
                         app.discovery.draft = None;
+                        if let Some(group) = group.as_deref() {
+                            app.persisted
+                                .networks
+                                .assign(&imported.alias, &[], Some(group));
+                            app.persist_settings();
+                        }
                         let backup = if imported.backup.is_some() {
                             " · backup creato"
                         } else {
@@ -267,7 +356,7 @@ impl SshDashApp {
                         ));
                         app.reload_hosts(cx);
                     }
-                    Ok((_, Err(error))) => app.discovery.error = Some(error),
+                    Ok((_, Err(error), _)) => app.discovery.error = Some(error),
                     Err(error) => app.discovery.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -285,7 +374,7 @@ impl SshDashApp {
     ) -> impl IntoElement {
         let label = endpoint.label();
         let target = endpoint.clone();
-        let configured = target.is_configured(&self.hosts);
+        let configured = self.discovery_configured(&target);
         let working = self.discovery.importing || self.hosts_loading;
         let mut row = div()
             .id(format!("disc-row-{label}"))
@@ -465,10 +554,11 @@ impl SshDashApp {
                     cx,
                 ))
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("Alias assegnato automaticamente"),
+                    div().text_xs().text_color(rgb(MUTED)).child(
+                        self.discovery_group(&draft.endpoint)
+                            .map(|group| format!("Gruppo: {group}"))
+                            .unwrap_or_else(|| "Senza gruppo".into()),
+                    ),
                 ),
         )
     }
@@ -563,6 +653,15 @@ impl SshDashApp {
             return card.child(self.discovery_form(draft, cx));
         }
 
+        if self.network.current.is_some() && self.active_network_group().is_none() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Associa la rete da Gestisci reti per raggruppare i nuovi PC."),
+            );
+        }
+
         card = card.child(
             div()
                 .flex()
@@ -600,7 +699,7 @@ impl SshDashApp {
                 let new = discovery
                     .devices
                     .iter()
-                    .filter(|device| !device.endpoint.is_configured(&self.hosts))
+                    .filter(|device| !self.discovery_configured(&device.endpoint))
                     .count();
                 format!(
                     "{new} nuovi host SSH in {subnet} · {} trovati in totale",
@@ -610,7 +709,7 @@ impl SshDashApp {
             card = card.child(div().text_xs().text_color(rgb(MUTED)).child(text));
         }
         let mut found = discovery.found().collect::<Vec<_>>();
-        found.sort_by_key(|host| host.endpoint.is_configured(&self.hosts));
+        found.sort_by_key(|host| self.discovery_configured(&host.endpoint));
         card = card.children(
             found
                 .into_iter()

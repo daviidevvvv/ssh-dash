@@ -149,13 +149,13 @@ impl SshDashApp {
                                     .child(self.host_display(&host.alias)),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .truncate()
-                            .child(state.result.status.label()),
-                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(
+                        if self.host_in_scope(host) {
+                            state.result.status.label()
+                        } else {
+                            "Fuori rete"
+                        },
+                    ))
                     .child(
                         div()
                             .flex()

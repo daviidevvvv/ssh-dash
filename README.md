@@ -26,6 +26,14 @@ Dashboard desktop nativa (Rust + GPUI Fast) per gli host SSH definiti in ~/.ssh/
 
 La scheda **Confronto PC** allinea gli ultimi 60 cicli di controllo di tutti gli host e usa la stessa scala di latenza TCP per ogni grafico. La fascia colorata sotto il grafico mostra gli esiti SSH, compresi i cicli senza dati. Seleziona un PC per aprire i suoi file, il terminale o le metriche dalle schede in alto.
 
+## Reti e gruppi
+
+Su Windows, SSH Dash riconosce il profilo della rete usata dalla route IPv4. In **Gestisci reti**, scrivi un nome (per esempio **Casa**) e scegli **Associa rete**. Il gruppo corrente passa in cima. I gruppi delle altre reti sono chiusi e i relativi PC risultano **Fuori rete**.
+
+Con **Crea gruppo** puoi preparare **Azienda** anche da casa, poi usare **Assegna non raggruppati** per i PC già presenti o **Assegna PC** per quello selezionato. Quando torni in azienda, scrivi lo stesso nome e usa **Associa rete**. Le assegnazioni restano nello stato locale di SSH Dash.
+
+Da **Scopri host**, per gli indirizzi IPv4 rilevati nella sottorete corrente, il modulo propone il gruppo associato alla rete. Scegli utente e chiave e conferma con **Salva host**.
+
 ## Alias personalizzati
 
 Con Rinomina puoi dare a ogni PC un nome tuo: viene mostrato ovunque, sempre affiancato dal nome originale da ~/.ssh/config. Salvato in ~/.ssh-dash/state.json insieme a MAC noti, tunnel salvati e dimensione della finestra; ~/.ssh/config non viene mai modificato. Campo vuoto = nome originale.

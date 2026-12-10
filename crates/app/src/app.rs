@@ -24,6 +24,7 @@ mod comparison;
 mod discovery;
 mod favorites;
 mod history;
+mod networks;
 
 use discovery::DiscoveryPanel;
 use history::ProbeHistory;
@@ -257,6 +258,7 @@ pub struct SshDashApp {
     selected_key: Option<usize>,
     key_name_input: Entity<InputState>,
     discovery: DiscoveryPanel,
+    network: networks::NetworkPanel,
     toast_cooldown: std::collections::HashMap<String, Instant>,
     tab: Tab,
     files_path: String,
@@ -433,6 +435,7 @@ impl SshDashApp {
             selected_key: None,
             key_name_input,
             discovery,
+            network: networks::NetworkPanel::new(window, cx),
             toast_cooldown: std::collections::HashMap::new(),
             tab: Tab::Overview,
             files_path: String::new(),
@@ -450,12 +453,23 @@ impl SshDashApp {
         };
         focus_handle.focus(window, cx);
         app.reload_hosts(cx);
+        app.start_network_watch(cx);
         app.start_auto_refresh(cx);
         app
     }
 
     fn start_scan(&mut self, cx: &mut Context<Self>) {
-        if self.hosts_loading || self.scanning || self.hosts.is_empty() {
+        if !self.network.checked || self.hosts_loading || self.scanning {
+            return;
+        }
+        let hosts: Vec<_> = self
+            .hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, host)| self.host_in_scope(host))
+            .map(|(index, host)| (index, host.clone()))
+            .collect();
+        if hosts.is_empty() {
             return;
         }
         self.scanning = true;
@@ -463,13 +477,12 @@ impl SshDashApp {
         let cycle = self.scan_cycle;
         cx.notify();
 
-        let hosts = self.hosts.clone();
         let generation = self.scan_generation;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(usize, ProbeResult)>();
 
         runtime().spawn(async move {
             let mut tasks = Vec::with_capacity(hosts.len());
-            for (index, host) in hosts.into_iter().enumerate() {
+            for (index, host) in hosts {
                 let sender = sender.clone();
                 tasks.push(tokio::spawn(async move {
                     let result = probe_host(&host, TCP_TIMEOUT).await;
@@ -1326,7 +1339,7 @@ impl SshDashApp {
     fn selected_connection(&self) -> Option<SshHost> {
         self.hosts
             .get(self.selected)
-            .filter(|host| host.config_error.is_none())
+            .filter(|host| host.config_error.is_none() && self.host_in_scope(host))
             .cloned()
     }
 
@@ -2819,12 +2832,12 @@ impl SshDashApp {
             entry.remote_host.clone(),
             entry.remote_port,
         );
-        if !self
-            .hosts
-            .iter()
-            .any(|host| host.config_error.is_none() && host.has_alias(&alias))
-        {
-            self.notice = Some(format!("Host tunnel {alias} non presente in ~/.ssh/config"));
+        if !self.hosts.iter().any(|host| {
+            host.config_error.is_none() && host.has_alias(&alias) && self.host_in_scope(host)
+        }) {
+            self.notice = Some(format!(
+                "Host tunnel {alias} non disponibile sulla rete corrente"
+            ));
             cx.notify();
             return;
         }
@@ -3484,7 +3497,12 @@ impl SshDashApp {
     fn host_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let host = &self.hosts[index];
         let state = &self.states[index];
-        let status = state.result.status;
+        let in_scope = self.host_in_scope(host);
+        let status = if in_scope {
+            state.result.status
+        } else {
+            HostStatus::Unknown
+        };
         let selected = index == self.selected;
 
         div()
@@ -3547,14 +3565,16 @@ impl SshDashApp {
                     .text_xs()
                     .text_color(status_color(status))
                     .font_family(MONO_FONT)
-                    .child(state.latency_text()),
+                    .child(if in_scope {
+                        state.latency_text()
+                    } else {
+                        "Fuori rete".into()
+                    }),
             )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<_> = (0..self.hosts.len())
-            .map(|index| self.host_row(index, cx))
-            .collect();
+        let rows = self.network_sidebar_rows(cx);
 
         div()
             .w(px(235.0))
@@ -3679,6 +3699,38 @@ impl SshDashApp {
                     .into_any_element()
             };
         };
+        if self.tab == Tab::Comparison {
+            return self.comparison_view(cx).into_any_element();
+        }
+        if !self.host_in_scope(host) {
+            let group = self.host_network(host).unwrap_or_default();
+            return div()
+                .id(scroll_id)
+                .flex_1()
+                .h_full()
+                .overflow_y_scrollbar()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.tab_navigation(cx))
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.host_display(&host.alias)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(format!("Fuori rete · {group}")),
+                )
+                .when(self.discovery.open && self.tab == Tab::Overview, |panel| {
+                    panel.child(self.discovery_card(cx))
+                })
+                .into_any_element();
+        }
         let state = &self.states[self.selected];
         let status = state.result.status;
         let color = status_color(status);
@@ -3880,21 +3932,32 @@ impl SshDashApp {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_hosts = self
+            .hosts
+            .iter()
+            .filter(|host| self.host_in_scope(host))
+            .count();
+        let other_hosts = self.hosts.len() - current_hosts;
         let status = if self.hosts_loading {
             "Caricamento host…".into()
         } else if self.scanning {
             format!(
                 "{} / {} online · controllo…",
                 self.online_count(),
-                self.hosts.len()
+                current_hosts
             )
         } else {
             format!(
                 "{} / {} online · {}",
                 self.online_count(),
-                self.hosts.len(),
+                current_hosts,
                 self.last_refresh_text()
             )
+        };
+        let status = if other_hosts == 0 {
+            status
+        } else {
+            format!("{status} · {other_hosts} fuori rete")
         };
         let content =
             div()

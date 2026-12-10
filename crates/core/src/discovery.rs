@@ -46,14 +46,19 @@ impl SshEndpoint {
         endpoint_label(&self.host, self.port)
     }
 
+    pub fn ipv4(&self) -> Option<Ipv4Addr> {
+        self.host.parse().ok()
+    }
+
     pub fn is_configured(&self, hosts: &[SshHost]) -> bool {
-        hosts
-            .iter()
-            .filter(|host| host.is_direct() && host.port == self.port)
-            .any(|host| {
-                Self::new(&host.host_name, host.port).as_ref() == Some(self)
-                    || host.has_alias(&self.host)
-            })
+        hosts.iter().any(|host| self.matches_profile(host))
+    }
+
+    pub fn matches_profile(&self, host: &SshHost) -> bool {
+        host.is_direct()
+            && host.port == self.port
+            && (Self::new(&host.host_name, host.port).as_ref() == Some(self)
+                || host.has_alias(&self.host))
     }
 
     fn from_known_hosts(token: &str) -> Option<Self> {
@@ -247,9 +252,18 @@ pub async fn import_discovered_host(
     endpoint: &SshEndpoint,
     user: &str,
     identity: Option<&Path>,
+    other_network_aliases: &[String],
 ) -> Result<ImportedHost, String> {
     let path = ssh_config_path().ok_or_else(|| "Home dell'utente non disponibile".to_string())?;
-    import_host(&path, endpoint, user, identity, false).await
+    import_host(
+        &path,
+        endpoint,
+        user,
+        identity,
+        false,
+        other_network_aliases,
+    )
+    .await
 }
 
 async fn import_host(
@@ -258,6 +272,7 @@ async fn import_host(
     user: &str,
     identity: Option<&Path>,
     explicit_path: bool,
+    other_network_aliases: &[String],
 ) -> Result<ImportedHost, String> {
     let user = user.trim();
     if user.chars().any(|c| c.is_control() || c == '"') || user.ends_with('\\') {
@@ -277,7 +292,15 @@ async fn import_host(
     if hosts.iter().any(|host| host.config_error.is_some()) {
         return Err("Correggi gli errori del config SSH prima di importare un host".to_string());
     }
-    if endpoint.is_configured(&hosts) {
+    let matching: Vec<_> = hosts
+        .iter()
+        .filter(|host| endpoint.matches_profile(host))
+        .collect();
+    if matching.iter().any(|host| {
+        !other_network_aliases
+            .iter()
+            .any(|alias| host.has_alias(alias))
+    }) {
         return Err(format!("{} è già configurato", endpoint.label()));
     }
     let base_alias = endpoint.generated_alias();
@@ -288,7 +311,11 @@ async fn import_host(
         }
         alias = format!("{base_alias}-{suffix}");
     }
-    let block = config_block_for(&alias, endpoint, user, identity.as_deref());
+    let mut block = config_block_for(&alias, endpoint, user, identity.as_deref());
+    if !matching.is_empty() {
+        // Distinct LANs can reuse an IP, but must never share a trusted host key.
+        block.push_str(&format!("    HostKeyAlias {alias}\n    CheckHostIP no\n"));
+    }
     // OpenSSH usa il primo valore: utente e chiave devono precedere gli eventuali default.
     // Host * riapre il contesto globale prima delle direttive originali.
     let contents = if config.is_empty() {
@@ -463,7 +490,7 @@ mod tests {
         assert_eq!(hosts[1].alternate_aliases(), ["family-desktop"]);
 
         let endpoint = SshEndpoint::new("192.0.2.10", 2222).unwrap();
-        let result = import_host(&path, &endpoint, "operator", Some(&key), true)
+        let result = import_host(&path, &endpoint, "operator", Some(&key), true, &[])
             .await
             .unwrap();
         assert_eq!(
@@ -484,9 +511,11 @@ mod tests {
         assert_eq!(office.user.as_deref(), Some("fallback"));
         assert!(!office.identities_only);
 
-        assert!(import_host(&path, &endpoint, "operator", Some(&key), true)
-            .await
-            .is_err());
+        assert!(
+            import_host(&path, &endpoint, "operator", Some(&key), true, &[])
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
     }
 
@@ -523,4 +552,47 @@ mod tests {
             Ipv4Addr::new(192, 0, 2, 0)
         );
     }
+}
+#[tokio::test]
+async fn separates_host_keys_for_the_same_address_on_different_networks() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config");
+    std::fs::write(
+        &config,
+        "Host office\n    HostName 192.0.2.21\n    User operator\n",
+    )
+    .unwrap();
+    let endpoint = SshEndpoint::new("192.0.2.21", 22).unwrap();
+    assert!(import_host(&config, &endpoint, "operator", None, true, &[])
+        .await
+        .is_err());
+    let home = import_host(
+        &config,
+        &endpoint,
+        "operator",
+        None,
+        true,
+        &["office".into()],
+    )
+    .await
+    .unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains(&format!("HostKeyAlias {}", home.alias)));
+    assert_eq!(
+        crate::config::load_profiles(&config, true)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(import_host(
+        &config,
+        &endpoint,
+        "operator",
+        None,
+        true,
+        &["office".into()]
+    )
+    .await
+    .is_err());
 }

@@ -4,6 +4,7 @@ mod app;
 mod brand;
 #[cfg(windows)]
 mod native_caption;
+mod network;
 mod tunnel;
 mod wake;
 
