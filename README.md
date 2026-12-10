@@ -92,6 +92,8 @@ cargo run -p ssh-dash-core --example keys_smoke
 
 ## Struttura
 
+Il tema scuro usa i colori del brand kit. Inter veste la GUI e JetBrains Mono i dati tecnici e il terminale. Le famiglie sono incorporate nell'app e distribuite con le rispettive licenze SIL Open Font License in `assets/fonts/`.
+
 crates/core: parsing config SSH, probe, SFTP batch, esecuzione comandi/metriche, gestione chiavi, WOL, stato persistito (nessuna dipendenza GUI).
 crates/app: interfaccia GPUI (gpui-kit 0.13 con feature gpui-fast).
 

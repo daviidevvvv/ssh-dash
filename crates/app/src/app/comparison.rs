@@ -4,7 +4,6 @@ use super::*;
 const HOST_COLUMN: f32 = 180.0;
 const AXIS_COLUMN: f32 = 48.0;
 const PLOT_HEIGHT: f32 = 72.0;
-const PLOT_BLUE: u32 = 0x75a8ff;
 
 impl SshDashApp {
     pub(super) fn comparison_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -111,7 +110,7 @@ impl SshDashApp {
             .p_3()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(if selected { 0x4272b6 } else { BORDER }))
+            .border_color(rgb(if selected { ACCENT } else { BORDER }))
             .bg(rgb(if selected { PANEL_SELECTED } else { PANEL }))
             .hover(|style| style.bg(rgb(PANEL_HOVER)))
             .cursor_pointer()
@@ -162,12 +161,7 @@ impl SshDashApp {
                             .flex()
                             .items_baseline()
                             .gap_2()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(latency),
-                            )
+                            .child(div().text_lg().font_family(MONO_FONT).child(latency))
                             .child(div().text_xs().text_color(rgb(MUTED)).child(result)),
                     ),
             )
@@ -193,6 +187,7 @@ impl SshDashApp {
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(rgb(MUTED))
+                                    .font_family(MONO_FONT)
                                     .child(format!("{} ms", scale.max_ms))
                                     .child("0 ms"),
                             )
@@ -264,17 +259,18 @@ fn latency_plot(samples: Vec<Option<Sample>>, max_ms: u128) -> impl IntoElement 
                             origin: point(x - px(1.5), y - px(1.5)),
                             size: size(px(3.0), px(3.0)),
                         },
-                        rgb(PLOT_BLUE),
+                        rgb(INFO),
                     ));
                 }
                 previous = true;
             }
             if let Ok(path) = path.build() {
-                window.paint_path(path, rgb(PLOT_BLUE));
+                window.paint_path(path, rgb(INFO));
             }
         },
     )
     .h(px(PLOT_HEIGHT))
+    .bg(rgb(BG))
     .flex_1()
     .min_w_0()
 }
@@ -282,8 +278,8 @@ fn latency_plot(samples: Vec<Option<Sample>>, max_ms: u128) -> impl IntoElement 
 fn outcome_legend() -> impl IntoElement {
     div().flex().flex_wrap().gap_3().children(
         [
-            ("Riuscito", GREEN),
-            ("Errore SSH", YELLOW),
+            ("Riuscito", ACCENT),
+            ("Errore SSH", AMBER),
             ("Non raggiungibile", RED),
             ("Senza dati", BORDER),
         ]

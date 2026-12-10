@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod brand;
 #[cfg(windows)]
 mod native_caption;
 mod tunnel;
@@ -9,7 +10,6 @@ mod wake;
 use app::SshDashApp;
 #[cfg(not(windows))]
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 const APP_TITLE: &str = "SSH Dash";
@@ -33,6 +33,7 @@ fn main() {
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        brand::load_fonts(cx);
 
         #[cfg(windows)]
         let defaults = WindowOptions {
@@ -63,7 +64,7 @@ fn main() {
             if let Err(error) = native_caption::enable(window) {
                 log::error!("Impossibile impostare la barra del titolo di Windows: {error}");
             }
-            Theme::change(ThemeMode::Dark, Some(window), cx);
+            brand::apply(window, cx);
             window.set_window_title(APP_TITLE);
             #[cfg(windows)]
             if let Err(error) = native_caption::set_app_icon(window) {

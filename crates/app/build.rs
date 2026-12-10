@@ -3,6 +3,8 @@ fn main() {
         println!("cargo:rerun-if-changed=app.rc");
         println!("cargo:rerun-if-changed=app.ico");
         println!("cargo:rerun-if-changed=app.manifest");
+        println!("cargo:rerun-if-changed=../../assets/fonts/Inter-OFL.txt");
+        println!("cargo:rerun-if-changed=../../assets/fonts/JetBrainsMono-OFL.txt");
         let version = concat!(
             "SSH_DASH_VERSION=",
             env!("CARGO_PKG_VERSION_MAJOR"),

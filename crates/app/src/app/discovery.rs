@@ -307,6 +307,7 @@ impl SshDashApp {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
+                            .font_family(MONO_FONT)
                             .truncate()
                             .child(source.to_string()),
                     ),
@@ -326,6 +327,7 @@ impl SshDashApp {
                     .py_2()
                     .rounded_md()
                     .bg(rgb(if working { PANEL_HOVER } else { ACCENT }))
+                    .text_color(rgb(if working { MUTED } else { BG }))
                     .text_xs()
                     .cursor_pointer()
                     .child("Configura")
@@ -402,7 +404,7 @@ impl SshDashApp {
                     .text_color(rgb(MUTED))
                     .child("Utente SSH remoto (vuoto per usare quello predefinito)"),
             )
-            .child(Input::new(&self.discovery.user));
+            .child(Input::new(&self.discovery.user).font_family(MONO_FONT));
         if !users.is_empty() {
             form = form.child(div().flex().flex_wrap().gap_2().children(
                 users.into_iter().enumerate().map(|(index, user)| {
@@ -440,7 +442,7 @@ impl SshDashApp {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(self.action_button(
+                .child(self.primary_action_button(
                     "disc-save",
                     if self.discovery.importing {
                         "Salvataggio…"
@@ -485,7 +487,12 @@ impl SshDashApp {
             .px_3()
             .py_2()
             .rounded_md()
-            .bg(rgb(if active { ACCENT } else { PANEL_HOVER }))
+            .bg(if active {
+                rgba(ACCENT_TINT)
+            } else {
+                rgb(PANEL_HOVER)
+            })
+            .text_color(rgb(if active { ACCENT } else { TEXT }))
             .text_xs()
             .cursor_pointer()
             .child(name)
@@ -520,7 +527,7 @@ impl SshDashApp {
                         div()
                             .flex()
                             .gap_2()
-                            .child(self.action_button(
+                            .child(self.primary_action_button(
                                 "disc-scan",
                                 if discovery.scanning {
                                     "Ricerca…"
@@ -546,7 +553,7 @@ impl SshDashApp {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(rgb(0x2a1416))
+                    .bg(rgb(ERROR_SURFACE))
                     .text_sm()
                     .text_color(rgb(AMBER))
                     .child(error.clone()),
@@ -566,9 +573,13 @@ impl SshDashApp {
                     div()
                         .flex_1()
                         .min_w(px(150.0))
-                        .child(Input::new(&discovery.address)),
+                        .child(Input::new(&discovery.address).font_family(MONO_FONT)),
                 )
-                .child(div().w(px(70.0)).child(Input::new(&discovery.port)))
+                .child(
+                    div()
+                        .w(px(70.0))
+                        .child(Input::new(&discovery.port).font_family(MONO_FONT)),
+                )
                 .child(self.action_button(
                     "disc-check-address",
                     if discovery.manual_check {

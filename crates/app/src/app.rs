@@ -6,6 +6,7 @@ use gpui_kit::component::input::{Enter, Escape, Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 #[cfg(not(windows))]
 use gpui_kit::component::TitleBar;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ssh_dash_core::{
     delete_remote, download_file, fetch_metrics, format_mac, generate_key, install_public_key,
@@ -15,6 +16,7 @@ use ssh_dash_core::{
     StateStore, TunnelDef, WakeDestination,
 };
 
+use crate::brand::*;
 use crate::tunnel::{TunnelPoll, TunnelProcess, TunnelSide};
 use crate::wake::{wake_and_wait, WaitResult};
 
@@ -27,20 +29,6 @@ use discovery::DiscoveryPanel;
 use history::ProbeHistory;
 
 const TCP_TIMEOUT: Duration = Duration::from_millis(2500);
-
-const BG: u32 = 0x0e1014;
-const PANEL: u32 = 0x14171d;
-const PANEL_HOVER: u32 = 0x1a1f29;
-const PANEL_SELECTED: u32 = 0x1b2230;
-const BORDER: u32 = 0x232833;
-const TEXT: u32 = 0xe6e9ef;
-const MUTED: u32 = 0x8a93a3;
-const ACCENT: u32 = 0x2563eb;
-const GREEN: u32 = 0x22c55e;
-const AMBER: u32 = 0xf59e0b;
-const YELLOW: u32 = 0xeab308;
-const RED: u32 = 0xef4444;
-const GRAY: u32 = 0x64748b;
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -55,9 +43,9 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 fn status_color(status: HostStatus) -> Rgba {
     match status {
-        HostStatus::Online => rgb(GREEN),
+        HostStatus::Online => rgb(ACCENT),
         HostStatus::AuthFailed => rgb(AMBER),
-        HostStatus::SshUnreachable => rgb(YELLOW),
+        HostStatus::SshUnreachable => rgb(AMBER),
         HostStatus::Offline => rgb(RED),
         HostStatus::Unknown => rgb(GRAY),
     }
@@ -153,7 +141,7 @@ struct TermLine {
 }
 
 enum TermEvent {
-    Line(String),
+    Line(TermKind, String),
     Exited,
 }
 
@@ -195,9 +183,9 @@ impl TunnelStatus {
 
     fn color(&self) -> Rgba {
         rgb(match self {
-            Self::Active => GREEN,
-            Self::Starting => YELLOW,
-            Self::Failed(_) => AMBER,
+            Self::Active => ACCENT,
+            Self::Starting => AMBER,
+            Self::Failed(_) => ERROR_TEXT,
             Self::Saved | Self::Stopped => MUTED,
         })
     }
@@ -1028,7 +1016,7 @@ impl SshDashApp {
             .bg(if selected {
                 rgb(PANEL_SELECTED)
             } else {
-                rgb(0x10131a)
+                rgb(BG)
             })
             .hover(|style| style.bg(rgb(PANEL_HOVER)))
             .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -1039,11 +1027,7 @@ impl SshDashApp {
                     .w(px(76.0))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if entry.is_dir {
-                        rgb(0x60a5fa)
-                    } else {
-                        rgb(MUTED)
-                    })
+                    .text_color(if entry.is_dir { rgb(INFO) } else { rgb(MUTED) })
                     .child(if entry.is_dir { "CARTELLA" } else { "FILE" }),
             )
             .child(
@@ -1080,7 +1064,7 @@ impl SshDashApp {
             .gap_2()
             .p_3()
             .rounded_lg()
-            .bg(rgb(0x171b24))
+            .bg(rgb(PANEL_SELECTED))
             .border_1()
             .border_color(rgb(BORDER))
             .child(
@@ -1130,7 +1114,7 @@ impl SshDashApp {
 
         if self.confirm_delete {
             card = card
-                .child(div().text_xs().text_color(rgb(0xf3a3a3)).child(format!(
+                .child(div().text_xs().text_color(rgb(ERROR_TEXT)).child(format!(
                     "Eliminare {} dal PC remoto? Azione irreversibile.",
                     entry.name
                 )))
@@ -1258,23 +1242,18 @@ impl SshDashApp {
             );
 
         if let Some(notice) = &self.files_notice {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .child(notice.clone()),
-            );
+            card = card.child(div().text_xs().text_color(rgb(INFO)).child(notice.clone()));
         }
         if let Some(error) = &self.files_error {
             card = card.child(
                 div()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0x2a1416))
+                    .bg(rgb(ERROR_SURFACE))
                     .border_1()
-                    .border_color(rgb(0x5b2226))
+                    .border_color(rgb(ERROR_BORDER))
                     .text_xs()
-                    .text_color(rgb(0xf3a3a3))
+                    .text_color(rgb(ERROR_TEXT))
                     .child(error.clone()),
             );
         }
@@ -1314,7 +1293,7 @@ impl SshDashApp {
                     .gap_2()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0x10131a))
+                    .bg(rgb(BG))
                     .border_1()
                     .border_color(rgb(BORDER))
                     .child(
@@ -1324,7 +1303,7 @@ impl SshDashApp {
                             .text_color(rgb(MUTED))
                             .child(format!("ANTEPRIMA — {name}")),
                     )
-                    .child(div().text_xs().child(text.clone())),
+                    .child(div().text_xs().font_family(MONO_FONT).child(text.clone())),
             );
         }
 
@@ -1626,12 +1605,13 @@ impl SshDashApp {
                     .h(px(24.0))
                     .px_2()
                     .rounded_md()
-                    .bg(rgb(0x1f2430))
+                    .bg(rgb(PANEL_SELECTED))
                     .text_xs()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _event, _window, cx| {
                         app.run_terminal_command(command.to_string(), cx);
                     }))
+                    .font_family(MONO_FONT)
                     .child(*label)
             })
             .collect();
@@ -1645,7 +1625,7 @@ impl SshDashApp {
                 div()
                     .text_xs()
                     .text_color(if session_active {
-                        rgb(GREEN)
+                        rgb(ACCENT)
                     } else {
                         rgb(MUTED)
                     })
@@ -1695,7 +1675,7 @@ impl SshDashApp {
                             .text_color(rgb(MUTED))
                             .child("TERMINALE"),
                     )
-                    .child(div().text_sm().child(host_label)),
+                    .child(div().text_sm().font_family(MONO_FONT).child(host_label)),
             )
             .child(div().flex().gap_2().children(chips))
             .child(session_controls);
@@ -1710,9 +1690,9 @@ impl SshDashApp {
                 .iter()
                 .map(|line| {
                     let (prefix, color) = match line.kind {
-                        TermKind::Command => (">", rgb(0x93c5fd)),
-                        TermKind::Output => ("", rgb(TEXT)),
-                        TermKind::Error => ("!", rgb(0xf3a3a3)),
+                        TermKind::Command => (">", rgb(ACCENT)),
+                        TermKind::Output => ("", rgb(TERMINAL_TEXT)),
+                        TermKind::Error => ("!", rgb(ERROR_TEXT)),
                     };
                     let text = if prefix.is_empty() {
                         line.text.clone()
@@ -1722,7 +1702,7 @@ impl SshDashApp {
                     div().w_full().overflow_hidden().child(
                         div()
                             .text_xs()
-                            .font_family("Consolas")
+                            .font_family(MONO_FONT)
                             .text_color(color)
                             .child(text),
                     )
@@ -1733,6 +1713,9 @@ impl SshDashApp {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(BG))
                     .overflow_hidden()
                     .children(lines),
             );
@@ -1742,7 +1725,7 @@ impl SshDashApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
+                    .text_color(rgb(INFO))
                     .child("esecuzione in corso…"),
             );
         }
@@ -1759,7 +1742,11 @@ impl SshDashApp {
                         .on_action(cx.listener(|app, _action: &Enter, window, cx| {
                             app.run_terminal(window, cx);
                         }))
-                        .child(Input::new(&self.term_input)),
+                        .child(
+                            Input::new(&self.term_input)
+                                .font_family(MONO_FONT)
+                                .bg(rgb(BG)),
+                        ),
                 )
                 .child(
                     div()
@@ -1771,7 +1758,7 @@ impl SshDashApp {
                         .px_3()
                         .rounded_md()
                         .bg(rgb(ACCENT))
-                        .text_color(rgb(0xffffff))
+                        .text_color(rgb(BG))
                         .text_xs()
                         .cursor_pointer()
                         .on_click(cx.listener(|app, _event, window, cx| {
@@ -1882,11 +1869,11 @@ impl SshDashApp {
                         .mt_1()
                         .p_2()
                         .rounded_md()
-                        .bg(rgb(0x2a1a08))
+                        .bg(rgb(WARNING_SURFACE))
                         .border_1()
-                        .border_color(rgb(0x5b4014))
+                        .border_color(rgb(WARNING_BORDER))
                         .text_xs()
-                        .text_color(rgb(0xf3c97a))
+                        .text_color(rgb(WARNING_TEXT))
                         .child(format!("Attenzione: {}", warnings.join(" · ")))
                 }
             });
@@ -1896,7 +1883,7 @@ impl SshDashApp {
                 div()
                     .pt_2()
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
+                    .text_color(rgb(INFO))
                     .child("lettura metriche in corso…"),
             );
         }
@@ -1906,11 +1893,11 @@ impl SshDashApp {
                     .mt_2()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0x2a1416))
+                    .bg(rgb(ERROR_SURFACE))
                     .border_1()
-                    .border_color(rgb(0x5b2226))
+                    .border_color(rgb(ERROR_BORDER))
                     .text_xs()
-                    .text_color(rgb(0xf3a3a3))
+                    .text_color(rgb(ERROR_TEXT))
                     .child(error.clone()),
             );
         }
@@ -2050,11 +2037,15 @@ impl SshDashApp {
             .h(px(28.0))
             .px_3()
             .rounded_md()
-            .bg(if active { rgb(ACCENT) } else { rgb(PANEL) })
+            .bg(if active {
+                rgba(ACCENT_TINT)
+            } else {
+                rgb(PANEL)
+            })
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
             .text_xs()
-            .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+            .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
             .cursor_pointer()
             .on_click(cx.listener(move |app, _event, _window, cx| {
                 app.tunnel_side = side;
@@ -2074,7 +2065,7 @@ impl SshDashApp {
             .px_2()
             .py_2()
             .rounded_md()
-            .bg(rgb(0x10131a))
+            .bg(rgb(BG))
             .child(
                 div()
                     .text_xs()
@@ -2089,10 +2080,16 @@ impl SshDashApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(div().text_sm().truncate().child(format!(
-                        "{} -> {}:{}",
-                        tunnel.local_port, tunnel.remote_host, tunnel.remote_port
-                    )))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_family(MONO_FONT)
+                            .truncate()
+                            .child(format!(
+                                "{} -> {}:{}",
+                                tunnel.local_port, tunnel.remote_host, tunnel.remote_port
+                            )),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -2109,8 +2106,8 @@ impl SshDashApp {
                     .h(px(26.0))
                     .px_3()
                     .rounded_md()
-                    .bg(rgb(0x7f1d1d))
-                    .text_color(rgb(0xffffff))
+                    .bg(rgb(DESTRUCTIVE_FILL))
+                    .text_color(rgb(TEXT))
                     .text_xs()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -2132,7 +2129,7 @@ impl SshDashApp {
                             .px_3()
                             .rounded_md()
                             .bg(rgb(ACCENT))
-                            .text_color(rgb(0xffffff))
+                            .text_color(rgb(BG))
                             .text_xs()
                             .cursor_pointer()
                             .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -2149,7 +2146,7 @@ impl SshDashApp {
                             .h(px(26.0))
                             .px_3()
                             .rounded_md()
-                            .bg(rgb(0x1f2430))
+                            .bg(rgb(PANEL_SELECTED))
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .cursor_pointer()
@@ -2214,7 +2211,7 @@ impl SshDashApp {
                         div()
                             .w(px(104.0))
                             .flex_none()
-                            .child(Input::new(&self.tun_local_input)),
+                            .child(Input::new(&self.tun_local_input).font_family(MONO_FONT)),
                     )
                     .child(self.side_chip("tun-side-local", "Locale (-L)", TunnelSide::Local, cx))
                     .child(self.side_chip("tun-side-remote", "Remoto (-R)", TunnelSide::Remote, cx))
@@ -2222,13 +2219,13 @@ impl SshDashApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.tun_host_input)),
+                            .child(Input::new(&self.tun_host_input).font_family(MONO_FONT)),
                     )
                     .child(
                         div()
                             .w(px(84.0))
                             .flex_none()
-                            .child(Input::new(&self.tun_remote_input)),
+                            .child(Input::new(&self.tun_remote_input).font_family(MONO_FONT)),
                     )
                     .child(self.action_button(
                         "tunnel-add",
@@ -2246,12 +2243,7 @@ impl SshDashApp {
             );
 
         if let Some(notice) = &self.notice {
-            card = card.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .child(notice.clone()),
-            );
+            card = card.child(div().text_xs().text_color(rgb(INFO)).child(notice.clone()));
         }
 
         if rows.is_empty() {
@@ -2328,10 +2320,7 @@ impl SshDashApp {
                 if line.contains("Pseudo-terminal will not be allocated") {
                     continue;
                 }
-                if tx_err
-                    .send(TermEvent::Line(format!("[stderr] {line}")))
-                    .is_err()
-                {
+                if tx_err.send(TermEvent::Line(TermKind::Error, line)).is_err() {
                     break;
                 }
             }
@@ -2349,20 +2338,26 @@ impl SshDashApp {
                         while let Some(pos) = pending.find('\n') {
                             let line: String = pending.drain(..=pos).collect();
                             let clean = line.trim_end_matches(['\n', '\r']).to_string();
-                            if tx_ev.send(TermEvent::Line(clean)).is_err() {
+                            if tx_ev
+                                .send(TermEvent::Line(TermKind::Output, clean))
+                                .is_err()
+                            {
                                 break 'read_loop;
                             }
                         }
                     }
                     Err(_) => {
                         if !pending.is_empty() {
-                            let _ = tx_ev.send(TermEvent::Line(std::mem::take(&mut pending)));
+                            let _ = tx_ev.send(TermEvent::Line(
+                                TermKind::Output,
+                                std::mem::take(&mut pending),
+                            ));
                         }
                     }
                 }
             }
             if !pending.is_empty() {
-                let _ = tx_ev.send(TermEvent::Line(pending));
+                let _ = tx_ev.send(TermEvent::Line(TermKind::Output, pending));
             }
             let _ = tx_ev.send(TermEvent::Exited);
         });
@@ -2387,11 +2382,8 @@ impl SshDashApp {
                         return;
                     }
                     match event {
-                        TermEvent::Line(text) => {
-                            app.term_lines.push(TermLine {
-                                kind: TermKind::Output,
-                                text,
-                            });
+                        TermEvent::Line(kind, text) => {
+                            app.term_lines.push(TermLine { kind, text });
                         }
                         TermEvent::Exited => {
                             app.term_session = None;
@@ -2621,7 +2613,7 @@ impl SshDashApp {
             .bg(if selected {
                 rgb(PANEL_SELECTED)
             } else {
-                rgb(0x10131a)
+                rgb(BG)
             })
             .hover(|style| style.bg(rgb(PANEL_HOVER)))
             .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -2633,7 +2625,7 @@ impl SshDashApp {
                     .w(px(84.0))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x60a5fa))
+                    .text_color(rgb(INFO))
                     .child(key.key_type.clone()),
             )
             .child(
@@ -2649,6 +2641,7 @@ impl SshDashApp {
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .truncate()
+                            .font_family(MONO_FONT)
                             .child(format!("{} · {}", key.comment, key.fingerprint)),
                     ),
             )
@@ -2708,7 +2701,7 @@ impl SshDashApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
+                    .text_color(rgb(INFO))
                     .child("lettura chiavi in corso…"),
             );
         }
@@ -2717,11 +2710,11 @@ impl SshDashApp {
                 div()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0x2a1416))
+                    .bg(rgb(ERROR_SURFACE))
                     .border_1()
-                    .border_color(rgb(0x5b2226))
+                    .border_color(rgb(ERROR_BORDER))
                     .text_xs()
-                    .text_color(rgb(0xf3a3a3))
+                    .text_color(rgb(ERROR_TEXT))
                     .child(error.clone()),
             );
         }
@@ -2753,7 +2746,7 @@ impl SshDashApp {
                         .gap_2()
                         .p_3()
                         .rounded_lg()
-                        .bg(rgb(0x171b24))
+                        .bg(rgb(PANEL_SELECTED))
                         .border_1()
                         .border_color(rgb(BORDER))
                         .child(
@@ -2794,7 +2787,7 @@ impl SshDashApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.key_name_input)),
+                        .child(Input::new(&self.key_name_input).font_family(MONO_FONT)),
                 )
                 .child(self.action_button(
                     "key-generate",
@@ -2938,6 +2931,7 @@ impl SshDashApp {
                             div()
                                 .text_2xl()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(MONO_FONT)
                                 .child(format!("{success:.0}%")),
                         )
                         .child(
@@ -2966,11 +2960,7 @@ impl SshDashApp {
                     .justify_end()
                     .children(sample.latency_ms.map(|ms| {
                         let height = 3.0 + 65.0 * ms as f32 / max;
-                        div()
-                            .w_full()
-                            .h(px(height))
-                            .rounded_t_sm()
-                            .bg(rgb(0x548df3))
+                        div().w_full().h(px(height)).rounded_t_sm().bg(rgb(INFO))
                     }))
             });
             panel = panel.child(
@@ -2985,10 +2975,16 @@ impl SshDashApp {
                             .justify_between()
                             .gap_2()
                             .child(div().text_xs().text_color(rgb(MUTED)).child("Latenza TCP"))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                "{}–{} ms · media {} ms",
-                                latency.min, latency.max, latency.mean
-                            ))),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "{}–{} ms · media {} ms",
+                                        latency.min, latency.max, latency.mean
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -3017,8 +3013,8 @@ impl SshDashApp {
             .child(
                 div().flex().flex_wrap().gap_3().children(
                     [
-                        ("Riuscito", GREEN),
-                        ("Errore SSH", YELLOW),
+                        ("Riuscito", ACCENT),
+                        ("Errore SSH", AMBER),
                         ("Non raggiungibile", RED),
                     ]
                     .into_iter()
@@ -3105,6 +3101,7 @@ impl SshDashApp {
             .border_color(rgb(BORDER))
             .text_xs()
             .text_color(rgb(MUTED))
+            .font_family(MONO_FONT)
             .child(format!(
                 "{} · {} · latenza {} · MAC {} · controllo {}",
                 host.endpoint(),
@@ -3199,8 +3196,12 @@ impl SshDashApp {
                     .h(px(26.0))
                     .px_2()
                     .rounded_md()
-                    .bg(if active { rgb(ACCENT) } else { rgb(0x1f2430) })
-                    .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+                    .bg(if active {
+                        rgba(ACCENT_TINT)
+                    } else {
+                        rgb(PANEL_SELECTED)
+                    })
+                    .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
                     .text_xs()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _event, _window, cx| {
@@ -3247,10 +3248,10 @@ impl SshDashApp {
                             .bg(if notifications_on {
                                 rgb(ACCENT)
                             } else {
-                                rgb(0x1f2430)
+                                rgb(PANEL_SELECTED)
                             })
                             .text_color(if notifications_on {
-                                rgb(0xffffff)
+                                rgb(BG)
                             } else {
                                 rgb(MUTED)
                             })
@@ -3371,20 +3372,41 @@ impl SshDashApp {
             .h(px(28.0))
             .px_3()
             .rounded_md()
-            .bg(if enabled { rgb(ACCENT) } else { rgb(0x1f2430) })
-            .text_color(if enabled {
-                rgb(0xffffff)
-            } else {
-                rgb(0x5b6270)
-            })
+            .bg(rgb(PANEL_SELECTED))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_color(rgb(if enabled { TEXT } else { MUTED }))
             .text_xs()
-            .cursor_pointer()
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(PANEL_HOVER)).border_color(rgb(BORDER_STRONG)))
+            })
             .on_click(cx.listener(move |app, _event, _window, cx| {
                 if enabled {
                     action(app, cx);
                 }
             }))
             .child(label)
+    }
+
+    fn primary_action_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        enabled: bool,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.action_button(id, label, enabled, action, cx)
+            .when(enabled, |button| {
+                button
+                    .bg(rgb(ACCENT))
+                    .border_color(rgb(ACCENT))
+                    .text_color(rgb(BG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(|style| style.bg(rgb(ACCENT_HOVER)).border_color(rgb(ACCENT_HOVER)))
+            })
     }
 
     fn tab_chip(
@@ -3403,12 +3425,16 @@ impl SshDashApp {
             .py_1()
             .rounded_full()
             .cursor_pointer()
-            .bg(if active { rgb(ACCENT) } else { rgb(PANEL) })
+            .bg(if active {
+                rgba(ACCENT_TINT)
+            } else {
+                rgb(PANEL)
+            })
             .border_1()
             .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if active { rgb(0xffffff) } else { rgb(MUTED) })
+            .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
             .on_click(cx.listener(move |app, _event, _window, cx| {
                 app.set_tab(tab, cx);
             }))
@@ -3446,7 +3472,13 @@ impl SshDashApp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(div().text_xs().text_color(rgb(MUTED)).child(label))
-            .child(div().text_xs().child(value))
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(MONO_FONT)
+                    .min_w_0()
+                    .child(value),
+            )
     }
 
     fn host_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3495,18 +3527,26 @@ impl SshDashApp {
                             .truncate()
                             .child(self.host_display(&host.alias)),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).truncate().child({
-                        let endpoint = host.endpoint();
-                        match self.profile_name(host) {
-                            Some(_) => format!("{endpoint} · {}", host.alias),
-                            None => endpoint,
-                        }
-                    })),
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(MONO_FONT)
+                            .text_color(rgb(MUTED))
+                            .truncate()
+                            .child({
+                                let endpoint = host.endpoint();
+                                match self.profile_name(host) {
+                                    Some(_) => format!("{endpoint} · {}", host.alias),
+                                    None => endpoint,
+                                }
+                            }),
+                    ),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(status_color(status))
+                    .font_family(MONO_FONT)
                     .child(state.latency_text()),
             )
     }
@@ -3678,13 +3718,19 @@ impl SshDashApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.host_display(&host.alias)),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child({
-                                let target = host.ssh_target();
-                                match self.profile_name(host) {
-                                    Some(_) => format!("{} · {}", host.alias, target),
-                                    None => target,
-                                }
-                            })),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(rgb(MUTED))
+                                    .child({
+                                        let target = host.ssh_target();
+                                        match self.profile_name(host) {
+                                            Some(_) => format!("{} · {}", host.alias, target),
+                                            None => target,
+                                        }
+                                    }),
+                            ),
                     )
                     .child(pill),
             )
@@ -3726,7 +3772,7 @@ impl SshDashApp {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(self.action_button(
+                        .child(self.primary_action_button(
                             "wake",
                             "Accendi e collegati",
                             host.is_direct() && self.wake_task.is_none(),
@@ -3755,12 +3801,8 @@ impl SshDashApp {
                 );
 
                 if let Some(notice) = &self.notice {
-                    column = column.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x93c5fd))
-                            .child(notice.clone()),
-                    );
+                    column =
+                        column.child(div().text_xs().text_color(rgb(INFO)).child(notice.clone()));
                 }
                 if self.discovery.open {
                     column = column.child(self.discovery_card(cx));
@@ -3771,11 +3813,11 @@ impl SshDashApp {
                         div()
                             .p_3()
                             .rounded_lg()
-                            .bg(rgb(0x1f1a12))
+                            .bg(rgb(WARNING_SURFACE))
                             .border_1()
-                            .border_color(rgb(0x4a3a1a))
+                            .border_color(rgb(WARNING_BORDER))
                             .text_xs()
-                            .text_color(rgb(0xd6b26b))
+                            .text_color(rgb(WARNING_TEXT))
                             .child(detail.clone()),
                     );
                 }
@@ -3854,45 +3896,47 @@ impl SshDashApp {
                 self.last_refresh_text()
             )
         };
-        let content = div()
-            .flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        img(self.logo.clone())
-                            .size(px(28.0))
-                            .flex_shrink_0()
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::APP_TITLE),
-                    )
-                    .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(BORDER)))
-                    .child(
-                        div()
-                            .size(px(7.0))
-                            .rounded_full()
-                            .bg(rgb(if self.online_count() > 0 { GREEN } else { GRAY })),
-                    )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(status)),
-            )
-            .child(self.action_button(
-                "refresh-header",
-                "Aggiorna",
-                !self.hosts_loading,
-                |app, cx| app.reload_hosts(cx),
-                cx,
-            ));
+        let content =
+            div()
+                .flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            img(self.logo.clone())
+                                .size(px(28.0))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(crate::APP_TITLE),
+                        )
+                        .child(div().w(px(1.0)).h(px(14.0)).bg(rgb(BORDER)))
+                        .child(div().size(px(7.0)).rounded_full().bg(rgb(
+                            if self.online_count() > 0 {
+                                ACCENT
+                            } else {
+                                GRAY
+                            },
+                        )))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(status)),
+                )
+                .child(self.action_button(
+                    "refresh-header",
+                    "Aggiorna",
+                    !self.hosts_loading,
+                    |app, cx| app.reload_hosts(cx),
+                    cx,
+                ));
 
         #[cfg(windows)]
         return content.px_4().py_2().border_b_1().border_color(rgb(BORDER));

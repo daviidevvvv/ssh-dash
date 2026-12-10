@@ -151,6 +151,7 @@ impl SshDashApp {
                                     .text_xs()
                                     .text_color(rgb(MUTED))
                                     .truncate()
+                                    .font_family(MONO_FONT)
                                     .child(subtitle),
                             ),
                     )
@@ -161,6 +162,8 @@ impl SshDashApp {
                             .py_1()
                             .rounded_md()
                             .bg(rgb(ACCENT))
+                            .text_color(rgb(BG))
+                            .hover(|style| style.bg(rgb(ACCENT_HOVER)))
                             .cursor_pointer()
                             .text_xs()
                             .child(action_label)
@@ -191,7 +194,7 @@ impl SshDashApp {
                     .is_empty();
             card = card
                 .child(Input::new(&self.favorite_name_input))
-                .child(Input::new(&self.favorite_command_input))
+                .child(Input::new(&self.favorite_command_input).font_family(MONO_FONT))
                 .child(
                     div()
                         .flex()
@@ -222,6 +225,8 @@ impl SshDashApp {
                     .py_2()
                     .rounded_md()
                     .bg(rgb(ACCENT))
+                    .text_color(rgb(BG))
+                    .hover(|style| style.bg(rgb(ACCENT_HOVER)))
                     .cursor_pointer()
                     .text_sm()
                     .child("Aggiungi comando")
@@ -262,11 +267,12 @@ impl SshDashApp {
                                 .px_3()
                                 .py_1()
                                 .rounded_md()
-                                .bg(rgb(if choice == destination {
-                                    ACCENT
+                                .bg(if choice == destination {
+                                    rgba(ACCENT_TINT)
                                 } else {
-                                    PANEL_HOVER
-                                }))
+                                    rgb(PANEL_HOVER)
+                                })
+                                .text_color(rgb(if choice == destination { ACCENT } else { TEXT }))
                                 .text_xs()
                                 .cursor_pointer()
                                 .child(label)
