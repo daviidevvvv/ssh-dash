@@ -3125,6 +3125,13 @@ impl SshDashApp {
             ))
     }
 
+    fn refresh_dashboard(&mut self, cx: &mut Context<Self>) {
+        self.reload_hosts(cx);
+        if self.tab == Tab::Overview && self.discovery.open {
+            self.start_discovery_scan(cx);
+        }
+    }
+
     fn reload_hosts(&mut self, cx: &mut Context<Self>) {
         if self.hosts_loading || self.discovery.importing {
             return;
@@ -3455,6 +3462,10 @@ impl SshDashApp {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "f5" {
+            self.refresh_dashboard(cx);
+            return;
+        }
         if !event.keystroke.modifiers.control {
             return;
         }
@@ -3470,7 +3481,7 @@ impl SshDashApp {
             "r" => match self.tab {
                 Tab::Files => self.reload_files(cx),
                 Tab::Metrics => self.fetch_metrics_selected(cx),
-                _ => self.reload_hosts(cx),
+                _ => self.refresh_dashboard(cx),
             },
             _ => {}
         }
@@ -3997,7 +4008,7 @@ impl SshDashApp {
                     "refresh-header",
                     "Aggiorna",
                     !self.hosts_loading,
-                    |app, cx| app.reload_hosts(cx),
+                    |app, cx| app.refresh_dashboard(cx),
                     cx,
                 ));
 

@@ -9,6 +9,7 @@ use super::*;
 
 struct ImportDraft {
     endpoint: SshEndpoint,
+    hostname: Option<String>,
     identity: Option<PathBuf>,
     network_id: Option<String>,
 }
@@ -250,8 +251,14 @@ impl SshDashApp {
             .current
             .as_ref()
             .map(|network| network.id.clone());
+        let hostname = self
+            .discovery
+            .found()
+            .find(|host| host.endpoint == endpoint)
+            .and_then(|host| host.hostname.clone());
         self.discovery.draft = Some(ImportDraft {
             endpoint,
+            hostname,
             identity: None,
             network_id,
         });
@@ -295,6 +302,7 @@ impl SshDashApp {
             return;
         };
         let endpoint = draft.endpoint.clone();
+        let hostname = draft.hostname.clone();
         let identity = draft.identity.clone();
         let group = self.discovery_group(&endpoint).map(str::to_owned);
         let network_id = draft.network_id.clone();
@@ -329,19 +337,24 @@ impl SshDashApp {
                 )
                 .await
             };
-            (endpoint, result, group)
+            (endpoint, result, group, hostname)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.discovery.importing = false;
                 match result {
-                    Ok((endpoint, Ok(imported), group)) => {
+                    Ok((endpoint, Ok(imported), group, hostname)) => {
                         app.discovery.draft = None;
                         if let Some(group) = group.as_deref() {
                             app.persisted
                                 .networks
                                 .assign(&imported.alias, &[], Some(group));
+                        }
+                        if let Some(hostname) = &hostname {
+                            app.persisted.set_alias(&imported.alias, Some(hostname));
+                        }
+                        if group.is_some() || hostname.is_some() {
                             app.persist_settings();
                         }
                         let backup = if imported.backup.is_some() {
@@ -351,12 +364,12 @@ impl SshDashApp {
                         };
                         app.notice = Some(format!(
                             "Salvato {} ({}){backup}",
-                            imported.alias,
+                            hostname.as_deref().unwrap_or(&imported.alias),
                             endpoint.label()
                         ));
                         app.reload_hosts(cx);
                     }
-                    Ok((_, Err(error), _)) => app.discovery.error = Some(error),
+                    Ok((_, Err(error), _, _)) => app.discovery.error = Some(error),
                     Err(error) => app.discovery.error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -369,10 +382,12 @@ impl SshDashApp {
     fn discovered_row(
         &self,
         endpoint: &SshEndpoint,
+        hostname: Option<&str>,
         source: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let label = endpoint.label();
+        let title = hostname.map_or_else(|| label.clone(), |name| format!("{name} · {label}"));
         let target = endpoint.clone();
         let configured = self.discovery_configured(&target);
         let working = self.discovery.importing || self.hosts_loading;
@@ -391,7 +406,7 @@ impl SshDashApp {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_sm().truncate().child(label))
+                    .child(div().text_sm().truncate().child(title))
                     .child(
                         div()
                             .text_xs()
@@ -710,11 +725,9 @@ impl SshDashApp {
         }
         let mut found = discovery.found().collect::<Vec<_>>();
         found.sort_by_key(|host| self.discovery_configured(&host.endpoint));
-        card = card.children(
-            found
-                .into_iter()
-                .map(|host| self.discovered_row(&host.endpoint, &host.banner, cx)),
-        );
+        card = card.children(found.into_iter().map(|host| {
+            self.discovered_row(&host.endpoint, host.hostname.as_deref(), &host.banner, cx)
+        }));
         if !discovery.known.is_empty() {
             card = card
                 .child(
@@ -727,7 +740,7 @@ impl SshDashApp {
                     discovery
                         .known
                         .iter()
-                        .map(|endpoint| self.discovered_row(endpoint, "In known_hosts", cx)),
+                        .map(|endpoint| self.discovered_row(endpoint, None, "In known_hosts", cx)),
                 );
         }
         card

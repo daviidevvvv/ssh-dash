@@ -84,6 +84,22 @@ impl SshEndpoint {
 pub struct DiscoveredHost {
     pub endpoint: SshEndpoint,
     pub banner: String,
+    pub hostname: Option<String>,
+}
+
+fn discovery_name(name: &str) -> Option<String> {
+    let name = name.trim_end_matches('.');
+    if name.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let short = name.split('.').next()?;
+    let valid = !short.is_empty()
+        && short.len() <= 63
+        && short.as_bytes()[0].is_ascii_alphanumeric()
+        && short
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+    valid.then(|| short.to_string())
 }
 
 pub fn local_ipv4() -> Option<Ipv4Addr> {
@@ -133,10 +149,26 @@ pub async fn probe_ssh_endpoint(endpoint: SshEndpoint) -> Option<DiscoveredHost>
     .await
     .ok()?
     .ok()?;
+    let peer = stream.peer_addr().ok();
     let banner = tokio::time::timeout(Duration::from_millis(900), read_banner(stream))
         .await
         .ok()??;
-    Some(DiscoveredHost { endpoint, banner })
+    let hostname = if let Some(peer) = peer {
+        let lookup = tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&peer.ip()));
+        tokio::time::timeout(Duration::from_millis(800), lookup)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(Result::ok)
+            .and_then(|name| discovery_name(&name))
+    } else {
+        None
+    };
+    Some(DiscoveredHost {
+        endpoint,
+        banner,
+        hostname,
+    })
 }
 
 /// Controlla la porta 22 della sola sottorete IPv4 /24 selezionata.
@@ -595,4 +627,11 @@ async fn separates_host_keys_for_the_same_address_on_different_networks() {
     )
     .await
     .is_err());
+}
+#[test]
+fn normalizes_discovered_hostname_and_ignores_numeric_fallback() {
+    assert_eq!(discovery_name("Desk.home.").as_deref(), Some("Desk"));
+    assert_eq!(discovery_name("192.0.2.45"), None);
+    assert_eq!(discovery_name("bad name.home"), None);
+    assert_eq!(discovery_name(".home"), None);
 }
