@@ -46,7 +46,7 @@ fn main() {
                     app.open_tab_at_startup(&startup_tab, cx);
                 }
                 if open_rename {
-                    app.start_rename_at_startup(window, cx);
+                    app.start_rename_at_startup();
                 }
                 if open_session {
                     app.start_terminal_session_at_startup(cx);

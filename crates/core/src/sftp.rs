@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::config::SshHost;
+use crate::config::{ssh_client, SshHost};
 
 const SFTP_TIMEOUT: Duration = Duration::from_secs(30);
 const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -27,28 +27,15 @@ pub struct RemoteListing {
 }
 
 fn sftp_command(host: &SshHost) -> Command {
-    let mut command = Command::new("sftp");
+    let target = if host.alias.contains(':') {
+        format!("[{}]", host.alias)
+    } else {
+        host.alias.clone()
+    };
+    let mut command = Command::from(ssh_client("sftp", true));
     command
-        .arg("-q")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new");
-    if let Some(identity) = &host.identity_file {
-        command
-            .arg("-o")
-            .arg("IdentitiesOnly=yes")
-            .arg("-i")
-            .arg(identity);
-    }
-    command
-        .arg("-P")
-        .arg(host.port.to_string())
-        .arg("-b")
-        .arg("-")
-        .arg(host.ssh_target())
+        .args(["-q", "-b", "-", "--", &target])
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

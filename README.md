@@ -16,8 +16,8 @@ Dashboard desktop nativa (Rust + GPUI Fast) per gli host SSH definiti in ~/.ssh/
 
 ## Cosa fa
 
-- Legge gli host da ~/.ssh/config (alias multipli, HostName, User, Port, IdentityFile).
-- Sonda ogni host in parallelo: TCP sulla porta SSH, verifica autenticazione con ssh -o BatchMode=yes (mai prompt password), ping per distinguere spento da SSH non attivo. All'avvio seleziona automaticamente il primo host online.
+- Elenca gli alias espliciti in ~/.ssh/config e risolve i profili con OpenSSH. Gli alias equivalenti condividono una riga e sono visibili in Panoramica. Porte, utenti, chiavi o proxy diversi generano profili distinti.
+- Controlla ogni profilo con OpenSSH in modalità batch. Per le connessioni dirette verifica anche la porta TCP e usa il ping quando SSH non risponde. All'avvio seleziona automaticamente il primo profilo online.
 - Lista host con stato colorato, latenza (con sparkline min/media/max sugli ultimi 60 campioni), MAC noto e dettaglio dell'ultimo errore. Refresh automatico ogni 20 secondi e manuale.
 - Wake-on-LAN: magic packet usando il MAC salvato in locale o letto dalla tabella ARP.
 - Notifiche Windows quando un host va giu o torna online, e quando disco (>=90%) o memoria (>=95%) superano la soglia (solo al primo attraversamento).
@@ -32,7 +32,7 @@ Tab Browser file (Ctrl+B), tramite il client sftp di OpenSSH in modalita batch: 
 
 ## Scopri host
 
-Pulsante Scopri host in Panoramica (o --discover all'avvio): mostra gli host presenti in known_hosts ma non ancora in config e avvia una scansione della sottorete locale /24 sulla porta 22 con banner SSH. Aggiungi scrive un blocco Host in ~/.ssh/config (prima crea un backup datato config-backup-<timestamp> nella stessa cartella) con alias discovered-<ultimo ottetto> e utente remoto opzionale, poi ricarica la lista senza riavviare l'app.
+Scopri host in Panoramica mostra gli indirizzi e le porte di known_hosts da importare. Scansiona rete locale cerca servizi con un banner SSH sulla porta 22 della sottorete /24. Aggiungi verifica il profilo e salva un alias basato su indirizzo e porta, con utente remoto opzionale. L'app crea un backup del config esistente nella stessa cartella e ricarica la lista.
 
 ## Impostazioni
 
@@ -51,7 +51,7 @@ Tab Metriche: hostname remoto, sistema operativo, uptime umanizzato, carico CPU 
 
 ## Tunnel SSH
 
-Tab Tunnel: tunnel -L (locale) o -R (remoto) con ssh -N, ServerAlive e uscita anticipata se la porta e occupata. Le definizioni sono persistite in ~/.ssh-dash/state.json: al riavvio compaiono come salvate (non avviate) con Riavvia/Rimuovi. Lo stato dei processi viene rilevato a ogni ciclo di refresh.
+Tab Tunnel: tunnel -L (locale) o -R (remoto) con ssh -N e uscita anticipata se la porta è occupata. Le definizioni sono persistite in ~/.ssh-dash/state.json: al riavvio compaiono come salvate (non avviate) con Riavvia/Rimuovi. Lo stato dei processi viene rilevato a ogni ciclo di refresh.
 
 ## Chiavi SSH
 
@@ -64,7 +64,7 @@ Tab Chiavi: elenca le coppie in ~/.ssh (tipo, commento, fingerprint SHA256, pres
 ## Scorciatoie e avvio
 
 - Ctrl+B: Panoramica / Browser file
-- Ctrl+R: ricarica stato host, cartella corrente o metriche a seconda della tab
+- Ctrl+R rilegge la configurazione SSH in Panoramica. Nelle schede Browser file e Metriche aggiorna la cartella corrente o i dati mostrati.
 
 ~~~powershell
 cargo run -p ssh-dash                          # dashboard

@@ -51,6 +51,31 @@ impl PersistedState {
         self.custom_alias(original).unwrap_or(original).to_string()
     }
 
+    pub fn profile_alias(&self, original: &str, alternates: &[String]) -> Option<&str> {
+        match self.aliases.get(original) {
+            Some(name) => Some(name.as_str()).filter(|name| !name.is_empty()),
+            None => alternates.iter().find_map(|alias| self.custom_alias(alias)),
+        }
+    }
+
+    pub fn set_profile_alias(&mut self, original: &str, alternates: &[String], name: &str) {
+        if name.trim().is_empty()
+            && alternates
+                .iter()
+                .any(|alias| self.custom_alias(alias).is_some())
+        {
+            // Una stringa vuota ricorda che il nome di gruppo è stato azzerato.
+            self.aliases.insert(original.to_string(), String::new());
+        } else {
+            self.set_alias(original, Some(name));
+        }
+    }
+
+    pub fn profile_mac(&self, original: &str, alternates: &[String]) -> Option<[u8; 6]> {
+        self.mac_for(original)
+            .or_else(|| alternates.iter().find_map(|alias| self.mac_for(alias)))
+    }
+
     /// Imposta o rimuove (None/vuoto) l'alias personalizzato di un host.
     pub fn set_alias(&mut self, original: &str, custom: Option<&str>) {
         match custom.map(str::trim).filter(|a| !a.is_empty()) {
@@ -127,6 +152,25 @@ pub fn save_state(state: &PersistedState) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuses_names_and_macs_saved_under_old_aliases() {
+        let mut state = PersistedState::default();
+        let alternatives = ["secondary".to_string()];
+        state.set_alias("secondary", Some("PC di prova"));
+        state.set_mac("secondary", [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            state.profile_alias("primary", &alternatives),
+            Some("PC di prova")
+        );
+        assert_eq!(
+            state.profile_mac("primary", &alternatives),
+            Some([1, 2, 3, 4, 5, 6])
+        );
+        state.set_profile_alias("primary", &alternatives, "");
+        assert_eq!(state.profile_alias("primary", &alternatives), None);
+        assert_eq!(state.custom_alias("secondary"), Some("PC di prova"));
+    }
 
     #[test]
     fn alias_roundtrip_and_removal() {

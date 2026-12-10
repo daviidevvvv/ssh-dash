@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 
-use crate::config::SshHost;
+use crate::config::{client_command, ssh_client, SshHost};
 use crate::wol::mac_for_ip;
 
 /// Stato sintetico di un host.
@@ -20,8 +20,8 @@ impl HostStatus {
     pub fn label(self) -> &'static str {
         match self {
             HostStatus::Unknown => "in attesa",
-            HostStatus::Offline => "spento",
-            HostStatus::SshUnreachable => "acceso, SSH non risponde",
+            HostStatus::Offline => "host non raggiungibile",
+            HostStatus::SshUnreachable => "SSH non disponibile",
             HostStatus::AuthFailed => "SSH: autenticazione fallita",
             HostStatus::Online => "online",
         }
@@ -30,7 +30,7 @@ impl HostStatus {
     pub fn short_label(self) -> &'static str {
         match self {
             HostStatus::Unknown => "…",
-            HostStatus::Offline => "spento",
+            HostStatus::Offline => "host non raggiungibile",
             HostStatus::SshUnreachable => "ssh giù",
             HostStatus::AuthFailed => "auth",
             HostStatus::Online => "online",
@@ -73,61 +73,68 @@ impl ProbeResult {
 /// Sonda un host: TCP sulla porta SSH, poi autenticazione batch; se la porta
 /// non risponde prova un ping per distinguere spento da SSH non attivo.
 pub async fn probe_host(host: &SshHost, tcp_timeout: Duration) -> ProbeResult {
-    let started = Instant::now();
-    let endpoint = host.endpoint();
+    if let Some(error) = &host.config_error {
+        return ProbeResult::new(HostStatus::SshUnreachable, None, Some(error.clone()));
+    }
 
-    match tokio::time::timeout(tcp_timeout, TcpStream::connect(&endpoint)).await {
-        Ok(Ok(_stream)) => {
-            let latency = started.elapsed().as_millis();
-            match ssh_auth_check(host).await {
-                Ok(()) => {
-                    let mut result = ProbeResult::new(HostStatus::Online, Some(latency), None);
-                    result.mac = mac_for_ip(&host.host_name).await;
-                    result
-                }
-                Err(detail) => {
-                    ProbeResult::new(HostStatus::AuthFailed, Some(latency), Some(detail))
-                }
+    let latency = if host.is_direct() {
+        let started = Instant::now();
+        match tokio::time::timeout(
+            tcp_timeout,
+            TcpStream::connect((host.host_name.as_str(), host.port)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Some(started.elapsed().as_millis()),
+            failure => {
+                let detail = match failure {
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => format!("timeout TCP su {}", host.endpoint()),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                let status = if ping_host(&host.host_name).await {
+                    HostStatus::SshUnreachable
+                } else {
+                    HostStatus::Offline
+                };
+                return ProbeResult::new(status, None, Some(detail));
             }
         }
-        Ok(Err(error)) => {
-            let awake = ping_host(&host.host_name).await;
-            let status = if awake {
-                HostStatus::SshUnreachable
-            } else {
-                HostStatus::Offline
-            };
-            ProbeResult::new(status, None, Some(error.to_string()))
+    } else {
+        None
+    };
+
+    match ssh_auth_check(host).await {
+        Ok(()) => {
+            let mut result = ProbeResult::new(HostStatus::Online, latency, None);
+            if host.is_direct() {
+                result.mac = mac_for_ip(&host.host_name).await;
+            }
+            result
         }
-        Err(_) => {
-            let awake = ping_host(&host.host_name).await;
-            let status = if awake {
-                HostStatus::SshUnreachable
+        Err(detail) => {
+            let status = if detail.contains("Permission denied") {
+                HostStatus::AuthFailed
             } else {
-                HostStatus::Offline
+                HostStatus::SshUnreachable
             };
-            ProbeResult::new(status, None, Some(format!("timeout TCP su {endpoint}")))
+            ProbeResult::new(status, latency, Some(detail))
         }
     }
 }
 
 async fn ssh_auth_check(host: &SshHost) -> Result<(), String> {
-    let mut command = Command::new("ssh");
+    let mut command = Command::from(ssh_client("ssh", true));
     command
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=4")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("-p")
-        .arg(host.port.to_string());
-    if let Some(identity) = &host.identity_file {
-        command.arg("-i").arg(identity);
-    }
-    command
-        .arg(host.ssh_target())
-        .arg("exit 0")
+        .args([
+            "-T",
+            "-o",
+            "SessionType=default",
+            "--",
+            &host.alias,
+            "exit 0",
+        ])
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
@@ -150,7 +157,7 @@ async fn ssh_auth_check(host: &SshHost) -> Result<(), String> {
 }
 
 pub async fn ping_host(host: &str) -> bool {
-    let mut command = Command::new("ping");
+    let mut command = Command::from(client_command("ping"));
     if cfg!(windows) {
         command.args(["-n", "1", "-w", "1200"]);
     } else {

@@ -4,10 +4,10 @@ use ssh_dash_core::{download_file, list_remote_dir, load_ssh_config};
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let wanted = args.get(1).map(String::as_str).unwrap_or("packardbell");
-    let hosts = load_ssh_config().expect("lettura ~/.ssh/config");
+    let hosts = load_ssh_config().await.expect("lettura ~/.ssh/config");
     let host = hosts
         .iter()
-        .find(|h| h.alias.eq_ignore_ascii_case(wanted))
+        .find(|h| h.has_alias(wanted))
         .unwrap_or_else(|| panic!("host {wanted} non trovato"));
     println!("Host: {} ({})", host.alias, host.ssh_target());
     let listing = list_remote_dir(host, "")

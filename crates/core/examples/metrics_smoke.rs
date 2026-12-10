@@ -5,10 +5,10 @@ async fn main() {
     let wanted = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "packardbell".to_string());
-    let hosts = load_ssh_config().expect("lettura ~/.ssh/config");
+    let hosts = load_ssh_config().await.expect("lettura ~/.ssh/config");
     let host = hosts
         .iter()
-        .find(|h| h.alias.eq_ignore_ascii_case(&wanted))
+        .find(|h| h.has_alias(&wanted))
         .unwrap_or_else(|| panic!("host {wanted} non trovato"));
     let out = run_remote_command(host, "hostname")
         .await

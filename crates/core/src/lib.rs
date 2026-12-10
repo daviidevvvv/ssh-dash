@@ -7,10 +7,12 @@ pub mod sftp;
 pub mod state;
 pub mod wol;
 
-pub use config::{home_dir, load_ssh_config, parse_ssh_config, ssh_config_path, SshHost};
+pub use config::{
+    home_dir, load_ssh_config, parse_ssh_aliases, ssh_client, ssh_config_path, SshHost,
+};
 pub use discovery::{
-    append_host_to_config, config_block_for, discover_ssh_hosts, generated_alias,
-    known_host_entries, local_ipv4, parse_known_hosts, subnet_base, DiscoveredHost,
+    append_host_to_config, discover_ssh_hosts, known_host_entries, local_ipv4, parse_known_hosts,
+    subnet_base, DiscoveredHost, ImportedHost, SshEndpoint,
 };
 pub use keys::{
     generate_key, install_public_key, load_local_keys, unix_install_command, validate_public_key,
