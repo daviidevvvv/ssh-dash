@@ -3867,7 +3867,7 @@ impl SshDashApp {
                     .gap_2()
                     .child(
                         img(self.logo.clone())
-                            .size(px(22.0))
+                            .size(px(28.0))
                             .flex_shrink_0()
                             .object_fit(ObjectFit::Contain),
                     )

@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="SSH Dash logo" width="160"></p>
+<p align="center"><img src="assets/app-icon.png" alt="SSH Dash logo" width="160"></p>
 
 <h1 align="center">SSH Dash</h1>
 
