@@ -6577,7 +6577,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-dash"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -6602,7 +6602,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-dash-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "dns-lookup",
  "serde",

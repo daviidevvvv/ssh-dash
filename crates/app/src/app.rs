@@ -471,6 +471,12 @@ impl SshDashApp {
         if !self.network.checked || self.hosts_loading || self.scanning {
             return;
         }
+        if !self.recover_unknown_network(cx) {
+            self.scan_in_scope(cx);
+        }
+    }
+
+    fn scan_in_scope(&mut self, cx: &mut Context<Self>) {
         let hosts: Vec<_> = self
             .hosts
             .iter()
@@ -3136,10 +3142,7 @@ impl SshDashApp {
     }
 
     fn refresh_dashboard(&mut self, cx: &mut Context<Self>) {
-        self.reload_hosts(cx);
-        if self.tab == Tab::Overview && self.discovery.open {
-            self.start_discovery_scan(cx);
-        }
+        self.request_network_check(true, cx);
     }
 
     fn reload_hosts(&mut self, cx: &mut Context<Self>) {
@@ -3160,6 +3163,7 @@ impl SshDashApp {
                     Ok(hosts) => app.apply_hosts(hosts, cx),
                     Err(error) => {
                         app.notice = Some(format!("Impossibile leggere il config SSH: {error}"));
+                        app.start_scan(cx);
                         cx.notify();
                     }
                 }
@@ -3592,7 +3596,7 @@ impl SshDashApp {
                     .child(if in_scope {
                         state.latency_text()
                     } else {
-                        "Fuori rete".into()
+                        self.out_of_scope_label().into()
                     }),
             )
     }
@@ -3752,7 +3756,7 @@ impl SshDashApp {
                     div()
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child(format!("Fuori rete · {group}")),
+                        .child(format!("{} · {group}", self.out_of_scope_label())),
                 )
                 .when(self.discovery.open && self.tab == Tab::Overview, |panel| {
                     panel.child(self.discovery_card(cx))
@@ -3986,7 +3990,11 @@ impl SshDashApp {
         let status = if other_hosts == 0 {
             status
         } else {
-            format!("{status} · {other_hosts} fuori rete")
+            if self.active_network_group().is_some() {
+                format!("{status} · {other_hosts} fuori rete")
+            } else {
+                format!("{status} · {other_hosts} da verificare")
+            }
         };
         let content =
             div()

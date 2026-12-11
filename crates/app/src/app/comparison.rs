@@ -153,7 +153,7 @@ impl SshDashApp {
                         if self.host_in_scope(host) {
                             state.result.status.label()
                         } else {
-                            "Fuori rete"
+                            self.out_of_scope_label()
                         },
                     ))
                     .child(

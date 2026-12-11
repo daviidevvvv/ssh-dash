@@ -19,7 +19,7 @@ pub use keys::{
     generate_key, install_public_key, load_local_keys, unix_install_command, validate_public_key,
     KeyInfo,
 };
-pub use probe::{ping_host, probe_host, HostStatus, ProbeResult};
+pub use probe::{confirms_network_host, ping_host, probe_host, HostStatus, ProbeResult};
 pub use remote::{
     fetch_metrics, run_remote_command, run_remote_command_timeout, ssh_shell_command,
     truncate_chars, RemoteCommandOutput, RemoteMetrics,

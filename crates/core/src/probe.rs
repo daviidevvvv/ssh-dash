@@ -104,7 +104,7 @@ pub async fn probe_host(host: &SshHost, tcp_timeout: Duration) -> ProbeResult {
         None
     };
 
-    match ssh_auth_check(host).await {
+    match ssh_auth_check(host, false).await {
         Ok(()) => {
             let mut result = ProbeResult::new(HostStatus::Online, latency, None);
             if host.is_direct() {
@@ -123,8 +123,24 @@ pub async fn probe_host(host: &SshHost, tcp_timeout: Duration) -> ProbeResult {
     }
 }
 
-async fn ssh_auth_check(host: &SshHost) -> Result<(), String> {
+/// Checks a saved peer for LAN identification. Only an already trusted
+/// SSH identity can provide evidence of the current group.
+pub async fn confirms_network_host(host: &SshHost) -> bool {
+    host.is_direct() && ssh_auth_check(host, true).await.is_ok()
+}
+
+async fn ssh_auth_check(host: &SshHost, require_known_key: bool) -> Result<(), String> {
     let mut command = Command::from(ssh_client("ssh", true));
+    if require_known_key {
+        command.args([
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "VerifyHostKeyDNS=no",
+            "-o",
+            "UpdateHostKeys=no",
+        ]);
+    }
     command
         .args([
             "-T",

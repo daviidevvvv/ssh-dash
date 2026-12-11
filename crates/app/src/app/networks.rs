@@ -12,6 +12,8 @@ enum MoveTarget {
 pub(super) struct NetworkPanel {
     pub(super) current: Option<LocalNetwork>,
     pub(super) checked: bool,
+    checking: bool,
+    reload_after_check: bool,
     link_open: bool,
     link_name: Entity<InputState>,
     link_error: Option<&'static str>,
@@ -31,6 +33,8 @@ impl NetworkPanel {
         Self {
             current: None,
             checked: false,
+            checking: false,
+            reload_after_check: false,
             link_open: false,
             link_name,
             link_error: None,
@@ -44,36 +48,66 @@ impl NetworkPanel {
 }
 
 impl SshDashApp {
-    pub(super) fn start_network_watch(&self, cx: &mut Context<Self>) {
+    pub(super) fn start_network_watch(&mut self, cx: &mut Context<Self>) {
+        self.request_network_check(false, cx);
         cx.spawn(async move |this: WeakEntity<Self>, cx| loop {
-            let current = cx
-                .background_executor()
-                .spawn(async { network::detect() })
-                .await;
+            cx.background_executor().timer(Duration::from_secs(3)).await;
             if this
-                .update(cx, |app, cx| app.update_network(current, cx))
+                .update(cx, |app, cx| app.request_network_check(false, cx))
                 .is_err()
             {
                 break;
             }
-            cx.background_executor().timer(Duration::from_secs(3)).await;
         })
         .detach();
     }
 
-    fn update_network(&mut self, current: Option<LocalNetwork>, cx: &mut Context<Self>) {
+    pub(super) fn request_network_check(&mut self, reload: bool, cx: &mut Context<Self>) {
+        self.network.reload_after_check |= reload;
+        if self.network.checking {
+            return;
+        }
+        self.network.checking = true;
+        let task = cx.background_executor().spawn(async { network::detect() });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let current = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.network.checking = false;
+                let reload = std::mem::take(&mut app.network.reload_after_check);
+                if reload {
+                    app.reload_hosts(cx);
+                }
+                app.update_network(current, cx);
+                if reload && app.tab == Tab::Overview && app.discovery.open {
+                    app.start_discovery_scan(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn update_network(&mut self, mut current: Option<LocalNetwork>, cx: &mut Context<Self>) {
         let initialized = self.network.checked;
+        if let (Some(next), Some(old)) = (&mut current, &self.network.current) {
+            if next.id == old.id && next.ip == old.ip && next.gateway.is_none() {
+                next.gateway.clone_from(&old.gateway);
+            }
+        }
         if initialized && self.network.current == current {
             return;
         }
         self.network.checked = true;
         self.network.current = current;
+        if let Some(group) = self.active_network_group().map(str::to_owned) {
+            self.remember_current_network(&group, false);
+        }
         self.network.expanded.clear();
         self.network.link_open = false;
         self.network.link_error = None;
         if initialized {
             self.discovery.network_changed();
-        } else if self.discovery.open {
+        }
+        if self.discovery.open {
             self.start_discovery_scan(cx);
         }
         self.refresh_network_hosts(cx);
@@ -122,10 +156,73 @@ impl SshDashApp {
     }
 
     pub(super) fn active_network_group(&self) -> Option<&str> {
-        self.network
-            .current
-            .as_ref()
-            .and_then(|current| self.persisted.networks.current(&current.id))
+        self.network.current.as_ref().and_then(|current| {
+            self.persisted
+                .networks
+                .current_on(&current.id, current.gateway.as_deref())
+        })
+    }
+
+    pub(super) fn out_of_scope_label(&self) -> &'static str {
+        if self.active_network_group().is_some() {
+            "Fuori rete"
+        } else {
+            "Rete da associare"
+        }
+    }
+
+    fn remember_current_network(&mut self, group: &str, explicit: bool) {
+        let Some(current) = &self.network.current else {
+            return;
+        };
+        let networks = &mut self.persisted.networks;
+        let old_group = networks.current(&current.id).map(str::to_owned);
+        let mut changed = networks.link_identity(group, &current.id);
+        if let Some(gateway) = &current.gateway {
+            let gateway_group = networks.current(gateway);
+            if gateway_group.is_none() || (explicit && gateway_group == old_group.as_deref()) {
+                changed |= networks.link_identity(group, gateway);
+            }
+        }
+        if changed {
+            self.persist_settings();
+        }
+    }
+
+    pub(super) fn recover_unknown_network(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_network_group().is_some() {
+            return false;
+        }
+        let Some(current) = &self.network.current else {
+            return false;
+        };
+        let candidates =
+            network::recovery_candidates(current.ip, &self.hosts, &self.persisted.networks);
+        if candidates.is_empty() {
+            return false;
+        }
+        self.scanning = true;
+        cx.notify();
+        let generation = self.scan_generation;
+        let task = runtime().spawn(network::recover_group(candidates));
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let group = task.await.ok().flatten();
+            let _ = this.update(cx, |app, cx| {
+                if app.scan_generation != generation {
+                    return;
+                }
+                app.scanning = false;
+                if let Some(group) = group {
+                    app.remember_current_network(&group, false);
+                    app.refresh_network_hosts(cx);
+                } else {
+                    app.scan_in_scope(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
     }
 
     pub(super) fn host_network(&self, host: &SshHost) -> Option<&str> {
@@ -162,24 +259,19 @@ impl SshDashApp {
         if self.discovery.importing {
             return;
         }
-        let Some(current) = &self.network.current else {
+        if self.network.current.is_none() {
             return;
-        };
+        }
         let Some(name) = self.normalized_group_name(&self.network.link_name.read(cx).value())
         else {
             self.network.link_error = Some("Usa un nome da 1 a 40 caratteri.");
             cx.notify();
             return;
         };
-        let profiles = &mut self.persisted.networks.profiles;
-        for ids in profiles.values_mut() {
-            ids.retain(|id| id != &current.id);
-        }
-        profiles.entry(name).or_default().push(current.id.clone());
+        self.remember_current_network(&name, true);
         self.network.expanded.clear();
         self.network.link_open = false;
         self.network.link_error = None;
-        self.persist_settings();
         self.refresh_network_hosts(cx);
     }
 

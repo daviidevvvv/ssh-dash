@@ -30,7 +30,7 @@ La scheda **Confronto PC** allinea gli ultimi 60 cicli di controllo di tutti gli
 
 Su Windows, SSH Dash riconosce il profilo della rete usata dalla route IPv4. Nella scheda **Reti**, sotto **Rete a cui sei collegato**, scegli **Imposta gruppo per questa rete**. Scrivi un nome (per esempio **Casa**) oppure scegli un gruppo esistente, poi premi **Salva rete attuale**. Il gruppo corrente passa in cima alla barra laterale. I PC delle altre reti risultano **Fuori rete**.
 
-In **PC e gruppi**, ogni riga mostra il nome del PC, il suo gruppo e il comando per spostarlo. Con **Sposta tutti** puoi assegnare insieme i PC senza gruppo. Usa **Nuovo gruppo per un’altra rete** per preparare **Azienda** anche da casa. Quando torni in azienda, seleziona il gruppo esistente in **Rete a cui sei collegato**. Le assegnazioni restano nello stato locale di SSH Dash.
+In **PC e gruppi**, ogni riga mostra il nome del PC, il suo gruppo e il comando per spostarlo. Con **Sposta tutti** puoi assegnare insieme i PC senza gruppo. Usa **Nuovo gruppo per un’altra rete** per preparare **Azienda** anche da casa. Al cambio di rete SSH Dash riconosce un gruppo anche dal gateway già salvato o da una connessione riuscita a un PC locale del gruppo con chiave host SSH già attendibile. Se il gruppo resta incerto, puoi associarlo da **Rete a cui sei collegato**. Le assegnazioni restano nello stato locale di SSH Dash.
 
 Da **Scopri host**, per gli indirizzi IPv4 rilevati nella sottorete corrente, il modulo propone il gruppo associato alla rete. Scegli utente e chiave e conferma con **Salva host**.
 

@@ -61,6 +61,25 @@ impl NetworkGroups {
         })
     }
 
+    pub fn current_on(&self, profile: &str, gateway: Option<&str>) -> Option<&str> {
+        self.current(profile)
+            .or_else(|| gateway.and_then(|id| self.current(id)))
+    }
+
+    pub fn link_identity(&mut self, group: &str, id: &str) -> bool {
+        if self.current(id) == Some(group) {
+            return false;
+        }
+        for ids in self.profiles.values_mut() {
+            ids.retain(|saved| saved != id);
+        }
+        self.profiles
+            .entry(group.to_owned())
+            .or_default()
+            .push(id.to_owned());
+        true
+    }
+
     pub fn group(&self, alias: &str, alternates: &[String]) -> Option<&str> {
         self.assignments
             .get(alias)
@@ -117,6 +136,30 @@ fn groups_survive_reload_and_only_allow_the_bound_network() {
     assert!(groups.reachable("canonical", &alternate, Some("Casa")));
     groups.assign("canonical", &alternate, None);
     assert!(groups.reachable("canonical", &alternate, None));
+}
+
+#[cfg(test)]
+#[test]
+fn gateway_recovers_recreated_profile_without_merging_adjacent_networks() {
+    let mut groups = NetworkGroups::default();
+    assert!(groups.link_identity("Azienda", "old-profile"));
+    assert!(groups.link_identity("Azienda", "gateway:192.0.2.1:02:00:00:00:00:01"));
+    assert!(groups.link_identity("Casa", "home-profile"));
+    assert_eq!(
+        groups.current_on("new-profile", Some("gateway:192.0.2.1:02:00:00:00:00:01")),
+        Some("Azienda")
+    );
+    assert_eq!(
+        groups.current_on("home-profile", Some("gateway:192.0.2.1:02:00:00:00:00:01")),
+        Some("Casa")
+    );
+    assert_eq!(
+        groups.current_on("other-profile", Some("gateway:192.0.2.1:02:00:00:00:00:02")),
+        None
+    );
+    assert!(!groups.link_identity("Azienda", "old-profile"));
+    assert!(groups.link_identity("Casa", "old-profile"));
+    assert_eq!(groups.current("old-profile"), Some("Casa"));
 }
 
 /// Stato locale persistente dell'app: alias personalizzati, MAC noti,
