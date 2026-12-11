@@ -11,8 +11,9 @@ pub use config::{
     home_dir, load_ssh_config, parse_ssh_aliases, ssh_client, ssh_config_path, SshHost,
 };
 pub use discovery::{
-    discover_ssh_hosts, import_discovered_host, known_host_entries, local_ipv4, parse_known_hosts,
-    probe_ssh_endpoint, subnet_base, DiscoveredHost, ImportedHost, SshEndpoint,
+    discover_ssh_hosts, discover_ssh_hosts_on_ports, discovery_ports, import_discovered_host,
+    known_host_entries, local_ipv4, parse_known_hosts, probe_ssh_endpoint, subnet_base,
+    DiscoveredHost, ImportedHost, SshEndpoint,
 };
 pub use keys::{
     generate_key, install_public_key, load_local_keys, unix_install_command, validate_public_key,

@@ -171,32 +171,71 @@ pub async fn probe_ssh_endpoint(endpoint: SshEndpoint) -> Option<DiscoveredHost>
     })
 }
 
-/// Controlla la porta 22 della sola sottorete IPv4 /24 selezionata.
+pub fn discovery_ports(extra: &str) -> Result<Vec<u16>, &'static str> {
+    let mut ports = vec![22, 2222, 22222];
+    for token in extra.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        if token.is_empty() {
+            continue;
+        }
+        let port = token
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or("Inserisci porte tra 1 e 65535, separate da virgole.")?;
+        if !ports.contains(&port) {
+            if ports.len() >= 11 {
+                return Err("Puoi aggiungere fino a 8 porte per scansione.");
+            }
+            ports.push(port);
+        }
+    }
+    Ok(ports)
+}
+
+/// Controlla le porte SSH predefinite nella sola sottorete IPv4 /24 selezionata.
 pub async fn discover_ssh_hosts(base: Ipv4Addr) -> Vec<DiscoveredHost> {
-    const PARALLEL_PROBES: usize = 32;
+    discover_ssh_hosts_on_ports(base, vec![22, 2222, 22222]).await
+}
+
+pub async fn discover_ssh_hosts_on_ports(base: Ipv4Addr, ports: Vec<u16>) -> Vec<DiscoveredHost> {
+    scan_discovery_ports(base, 1..=254, ports).await
+}
+
+async fn scan_discovery_ports(
+    base: Ipv4Addr,
+    addresses: std::ops::RangeInclusive<u8>,
+    mut ports: Vec<u16>,
+) -> Vec<DiscoveredHost> {
+    const PARALLEL_PROBES: usize = 64;
     let [a, b, c, _] = base.octets();
-    let mut addresses = 1..=254u8;
+    ports.retain(|port| *port != 0);
+    ports.sort_unstable();
+    ports.dedup();
+    let mut endpoints =
+        addresses.flat_map(|last| ports.iter().copied().map(move |port| (last, port)));
     let mut tasks = tokio::task::JoinSet::new();
-    let probe = move |last| async move {
+    let probe = move |(last, port)| async move {
         let endpoint = SshEndpoint {
             host: Ipv4Addr::new(a, b, c, last).to_string(),
-            port: 22,
+            port,
         };
-        probe_ssh_endpoint(endpoint).await.map(|host| (last, host))
+        probe_ssh_endpoint(endpoint)
+            .await
+            .map(|host| ((last, port), host))
     };
-    for last in addresses.by_ref().take(PARALLEL_PROBES) {
-        tasks.spawn(probe(last));
+    for endpoint in endpoints.by_ref().take(PARALLEL_PROBES) {
+        tasks.spawn(probe(endpoint));
     }
     let mut found = Vec::new();
     while let Some(result) = tasks.join_next().await {
         if let Ok(Some(item)) = result {
             found.push(item);
         }
-        if let Some(last) = addresses.next() {
-            tasks.spawn(probe(last));
+        if let Some(endpoint) = endpoints.next() {
+            tasks.spawn(probe(endpoint));
         }
     }
-    found.sort_unstable_by_key(|(last, _)| *last);
+    found.sort_unstable_by_key(|(endpoint, _)| *endpoint);
     found.into_iter().map(|(_, host)| host).collect()
 }
 
@@ -634,4 +673,40 @@ fn normalizes_discovered_hostname_and_ignores_numeric_fallback() {
     assert_eq!(discovery_name("192.0.2.45"), None);
     assert_eq!(discovery_name("bad name.home"), None);
     assert_eq!(discovery_name(".home"), None);
+}
+#[test]
+fn scan_ports_include_defaults_and_reject_invalid_entries() {
+    assert_eq!(discovery_ports("").unwrap(), [22, 2222, 22222]);
+    assert_eq!(
+        discovery_ports(" 2200, 22222; 2200 65535 ").unwrap(),
+        [22, 2222, 22222, 2200, 65535]
+    );
+    for invalid in ["0", "65536", "22-30", "ssh", "1 2 3 4 5 6 7 8 9"] {
+        assert!(discovery_ports(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[tokio::test]
+async fn subnet_scanner_preserves_nonstandard_ssh_port_and_ignores_other_protocols() {
+    use tokio::io::AsyncWriteExt;
+    let ssh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_port = ssh.local_addr().unwrap().port();
+    let other_port = other.local_addr().unwrap().port();
+    let (found, (), ()) = tokio::join!(
+        scan_discovery_ports(Ipv4Addr::LOCALHOST, 1..=1, vec![ssh_port, other_port]),
+        async {
+            let (mut client, _) = ssh.accept().await.unwrap();
+            client.write_all(b"SSH-2.0-Fixture\r\n").await.unwrap();
+        },
+        async {
+            let (mut client, _) = other.accept().await.unwrap();
+            client.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        }
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].endpoint,
+        SshEndpoint::new("127.0.0.1", ssh_port).unwrap()
+    );
 }

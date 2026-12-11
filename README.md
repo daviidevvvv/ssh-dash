@@ -48,7 +48,7 @@ Dal Browser file, **Salva cartella** aggiunge il percorso corrente alla scheda P
 
 ## Scopri host
 
-**Scopri host** avvia la ricerca dei servizi SSH sulla porta 22 nella sottorete IPv4 locale /24 e mostra anche gli indirizzi in known_hosts. Per controllare una porta diversa o un singolo dispositivo, inserisci l’indirizzo e usa **Cerca indirizzo**.
+**Scopri host** cerca servizi SSH sulle porte 22, 2222 e 22222 nella sottorete IPv4 locale /24 e mostra anche gli indirizzi in known_hosts. Aggiungi fino a otto **Porte extra** separate da virgole e premi **Scansiona rete locale** per controllarle sulla rete. Per un singolo dispositivo usa **Cerca indirizzo** con il suo indirizzo e la porta.
 
 Scegli **Configura** accanto al dispositivo, indica l’utente remoto e seleziona una chiave privata SSH dall’elenco o con **Sfoglia**. Puoi usare le impostazioni predefinite di OpenSSH. **Salva host** genera l’alias da indirizzo e porta, verifica il profilo, crea un backup del config esistente e ricarica la dashboard. La ricerca controlla il servizio SSH. La verifica della chiave host resta affidata a OpenSSH.
 

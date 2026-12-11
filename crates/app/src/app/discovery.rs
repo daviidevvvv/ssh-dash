@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use ssh_dash_core::{
-    discover_ssh_hosts, import_discovered_host, known_host_entries, local_ipv4, probe_ssh_endpoint,
-    subnet_base, DiscoveredHost, SshEndpoint,
+    discover_ssh_hosts_on_ports, discovery_ports, import_discovered_host, known_host_entries,
+    local_ipv4, probe_ssh_endpoint, subnet_base, DiscoveredHost, SshEndpoint,
 };
 
 use super::*;
@@ -20,6 +20,7 @@ pub(super) struct DiscoveryPanel {
     scanning: bool,
     generation: u64,
     subnet: Option<String>,
+    scanned_ports: String,
     devices: Vec<DiscoveredHost>,
     manual: Option<DiscoveredHost>,
     manual_check: bool,
@@ -28,6 +29,7 @@ pub(super) struct DiscoveryPanel {
     error: Option<String>,
     address: Entity<InputState>,
     port: Entity<InputState>,
+    extra_ports: Entity<InputState>,
     user: Entity<InputState>,
 }
 
@@ -35,6 +37,7 @@ impl DiscoveryPanel {
     pub(super) fn new(window: &mut Window, cx: &mut Context<SshDashApp>) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Indirizzo IP o nome"));
         let port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
+        let extra_ports = cx.new(|cx| InputState::new(window, cx).placeholder("Es. 2200, 8022"));
         let user = cx.new(|cx| InputState::new(window, cx).placeholder("Es. user"));
         cx.observe(&address, |_, _, cx| cx.notify()).detach();
         Self {
@@ -43,6 +46,7 @@ impl DiscoveryPanel {
             scanning: false,
             generation: 0,
             subnet: None,
+            scanned_ports: String::new(),
             devices: Vec::new(),
             manual: None,
             manual_check: false,
@@ -51,6 +55,7 @@ impl DiscoveryPanel {
             error: None,
             address,
             port,
+            extra_ports,
             user,
         }
     }
@@ -161,12 +166,25 @@ impl SshDashApp {
             return;
         };
         let base = subnet_base(ip);
+        let ports = match discovery_ports(&self.discovery.extra_ports.read(cx).value()) {
+            Ok(ports) => ports,
+            Err(error) => {
+                self.discovery.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
         self.discovery.scanning = true;
         self.discovery.subnet = Some(format!("{base}/24"));
+        self.discovery.scanned_ports = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         self.discovery.error = None;
         cx.notify();
         let generation = self.discovery.generation;
-        let task = runtime().spawn(discover_ssh_hosts(base));
+        let task = runtime().spawn(discover_ssh_hosts_on_ports(base, ports));
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -685,6 +703,25 @@ impl SshDashApp {
                 .gap_2()
                 .child(
                     div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Porte di rete: 22, 2222, 22222"),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child("Porte extra"))
+                .child(
+                    div()
+                        .w(px(150.0))
+                        .child(Input::new(&discovery.extra_ports).font_family(MONO_FONT)),
+                ),
+        );
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
                         .flex_1()
                         .min_w(px(150.0))
                         .child(Input::new(&discovery.address).font_family(MONO_FONT)),
@@ -709,7 +746,10 @@ impl SshDashApp {
         );
         if let Some(subnet) = &discovery.subnet {
             let text = if discovery.scanning {
-                format!("Ricerca di dispositivi SSH in {subnet} sulla porta 22…")
+                format!(
+                    "Ricerca SSH in {subnet} · porte {}…",
+                    discovery.scanned_ports
+                )
             } else {
                 let new = discovery
                     .devices
@@ -717,8 +757,9 @@ impl SshDashApp {
                     .filter(|device| !self.discovery_configured(&device.endpoint))
                     .count();
                 format!(
-                    "{new} nuovi host SSH in {subnet} · {} trovati in totale",
-                    discovery.devices.len()
+                    "{new} nuovi host SSH in {subnet} · {} in totale · porte {}",
+                    discovery.devices.len(),
+                    discovery.scanned_ports
                 )
             };
             card = card.child(div().text_xs().text_color(rgb(MUTED)).child(text));
