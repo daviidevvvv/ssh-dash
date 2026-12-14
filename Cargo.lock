@@ -6577,7 +6577,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-dash"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -6602,13 +6602,14 @@ dependencies = [
 
 [[package]]
 name = "ssh-dash-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "dns-lookup",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "windows 0.62.2",
 ]
 
 [[package]]

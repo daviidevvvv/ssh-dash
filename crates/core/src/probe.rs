@@ -13,6 +13,8 @@ pub enum HostStatus {
     Offline,
     SshUnreachable,
     AuthFailed,
+    AdbUnreachable,
+    AdbUnauthorized,
     Online,
 }
 
@@ -23,6 +25,8 @@ impl HostStatus {
             HostStatus::Offline => "host non raggiungibile",
             HostStatus::SshUnreachable => "SSH non disponibile",
             HostStatus::AuthFailed => "SSH: autenticazione fallita",
+            HostStatus::AdbUnreachable => "ADB non disponibile",
+            HostStatus::AdbUnauthorized => "ADB: autorizzazione necessaria sul device",
             HostStatus::Online => "online",
         }
     }
@@ -33,6 +37,8 @@ impl HostStatus {
             HostStatus::Offline => "host non raggiungibile",
             HostStatus::SshUnreachable => "ssh giù",
             HostStatus::AuthFailed => "auth",
+            HostStatus::AdbUnreachable => "adb giu",
+            HostStatus::AdbUnauthorized => "adb auth",
             HostStatus::Online => "online",
         }
     }
@@ -73,6 +79,9 @@ impl ProbeResult {
 /// Sonda un host: TCP sulla porta SSH, poi autenticazione batch; se la porta
 /// non risponde prova un ping per distinguere spento da SSH non attivo.
 pub async fn probe_host(host: &SshHost, tcp_timeout: Duration) -> ProbeResult {
+    if host.is_adb() {
+        return probe_adb(host, tcp_timeout).await;
+    }
     if let Some(error) = &host.config_error {
         return ProbeResult::new(HostStatus::SshUnreachable, None, Some(error.clone()));
     }
@@ -123,10 +132,115 @@ pub async fn probe_host(host: &SshHost, tcp_timeout: Duration) -> ProbeResult {
     }
 }
 
+/// Sonda un device ADB: TCP su 5555, poi `adb connect` + `get-state`.
+/// `unauthorized` e' distinto da offline: il device risponde ma questo PC
+/// va autorizzato sullo schermo del device stesso.
+async fn probe_adb(host: &SshHost, tcp_timeout: Duration) -> ProbeResult {
+    let started = Instant::now();
+    match tokio::time::timeout(
+        tcp_timeout,
+        TcpStream::connect((host.host_name.as_str(), host.port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        failure => {
+            let detail = match failure {
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!("timeout TCP su {}", host.endpoint()),
+                Ok(Ok(_)) => unreachable!(),
+            };
+            let status = if ping_host(&host.host_name).await {
+                HostStatus::AdbUnreachable
+            } else {
+                HostStatus::Offline
+            };
+            return ProbeResult::new(status, None, Some(detail));
+        }
+    }
+    let latency = Some(started.elapsed().as_millis());
+    let state = adb_device_state(&host.adb_serial()).await;
+    match state {
+        AdbDeviceState::Device => {
+            let mut result = ProbeResult::new(HostStatus::Online, latency, None);
+            result.mac = mac_for_ip(&host.host_name).await;
+            result
+        }
+        AdbDeviceState::Unauthorized => {
+            let mut result = ProbeResult::new(
+                HostStatus::AdbUnauthorized,
+                latency,
+                Some(
+                    "ADB risponde ma questo PC non e' autorizzato: consenti il debug ADB sullo schermo del device"
+                        .to_string(),
+                ),
+            );
+            result.mac = mac_for_ip(&host.host_name).await;
+            result
+        }
+        AdbDeviceState::Unavailable(detail) => {
+            ProbeResult::new(HostStatus::AdbUnreachable, latency, Some(detail))
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AdbDeviceState {
+    Device,
+    Unauthorized,
+    Unavailable(String),
+}
+
+pub(crate) fn classify_adb_state(stdout: &str, stderr: &str, success: bool) -> AdbDeviceState {
+    let state = stdout.trim();
+    if success && state == "device" {
+        return AdbDeviceState::Device;
+    }
+    if state == "unauthorized" || stderr.contains("unauthorized") {
+        return AdbDeviceState::Unauthorized;
+    }
+    let detail = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("stato ADB sconosciuto")
+        .to_string();
+    AdbDeviceState::Unavailable(detail)
+}
+
+/// `adb connect` (idempotente) seguito da `adb -s <serial> get-state`.
+pub(crate) async fn adb_device_state(serial: &str) -> AdbDeviceState {
+    let mut connect = Command::from(client_command("adb"));
+    connect
+        .arg("connect")
+        .arg(serial)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let _ = tokio::time::timeout(Duration::from_secs(6), connect.output()).await;
+    let mut command = Command::from(client_command("adb"));
+    command
+        .args(["-s", serial, "get-state"])
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match tokio::time::timeout(Duration::from_secs(6), command.output()).await {
+        Ok(Ok(output)) => classify_adb_state(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+            output.status.success(),
+        ),
+        Ok(Err(error)) => AdbDeviceState::Unavailable(format!("impossibile avviare adb: {error}")),
+        Err(_) => AdbDeviceState::Unavailable("adb get-state: timeout".to_string()),
+    }
+}
+
 /// Checks a saved peer for LAN identification. Only an already trusted
 /// SSH identity can provide evidence of the current group.
 pub async fn confirms_network_host(host: &SshHost) -> bool {
-    host.is_direct() && ssh_auth_check(host, true).await.is_ok()
+    host.is_direct() && !host.is_adb() && ssh_auth_check(host, true).await.is_ok()
 }
 
 async fn ssh_auth_check(host: &SshHost, require_known_key: bool) -> Result<(), String> {
@@ -181,8 +295,37 @@ pub async fn ping_host(host: &str) -> bool {
     }
     command
         .arg(host)
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    matches!(command.status().await, Ok(status) if status.success())
+    matches!(
+        tokio::time::timeout(Duration::from_secs(4), command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_adb_get_state_output() {
+        assert_eq!(
+            classify_adb_state("device\n", "", true),
+            AdbDeviceState::Device
+        );
+        assert_eq!(
+            classify_adb_state("", "error: device unauthorized.", false),
+            AdbDeviceState::Unauthorized
+        );
+        assert_eq!(
+            classify_adb_state("unauthorized", "", false),
+            AdbDeviceState::Unauthorized
+        );
+        assert!(matches!(
+            classify_adb_state("", "error: device offline", false),
+            AdbDeviceState::Unavailable(_)
+        ));
+    }
 }

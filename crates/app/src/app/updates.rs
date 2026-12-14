@@ -14,7 +14,7 @@ impl SshDashApp {
                 {
                     break;
                 }
-                executor.timer(Duration::from_secs(6 * 60 * 60)).await;
+                executor.timer(Duration::from_secs(30 * 60)).await;
             }
         })
         .detach();
@@ -74,10 +74,10 @@ impl SshDashApp {
     }
 
     pub(super) fn update_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        if matches!(self.update, Status::Available(_)) {
+        if let Status::Available(update) = &self.update {
             return self.primary_action_button(
                 "install-update",
-                "Aggiorna e riavvia",
+                format!("⬇ Aggiorna v{}", update.version),
                 true,
                 |app, cx| app.install_update(cx),
                 cx,

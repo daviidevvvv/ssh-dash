@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::process::Command;
 
 use crate::config::{
     endpoint_label, home_dir, parse_ssh_aliases, resolve_profile, ssh_config_path, SshHost,
@@ -44,6 +45,14 @@ impl SshEndpoint {
 
     pub fn label(&self) -> String {
         endpoint_label(&self.host, self.port)
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     pub fn ipv4(&self) -> Option<Ipv4Addr> {
@@ -171,8 +180,57 @@ pub async fn probe_ssh_endpoint(endpoint: SshEndpoint) -> Option<DiscoveredHost>
     })
 }
 
+/// Controlla un endpoint ADB (porta 5555): TCP, poi stato del device via adb.
+/// Restituisce anche i device non ancora autorizzati, da mostrare in UI come
+/// «da autorizzare» invece di fingere che non esistano.
+pub async fn probe_adb_endpoint(endpoint: SshEndpoint) -> Option<DiscoveredHost> {
+    use crate::config::client_command;
+    use crate::probe::{adb_device_state, AdbDeviceState};
+    let stream = tokio::time::timeout(
+        Duration::from_millis(750),
+        TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    drop(stream);
+    let serial = endpoint.label();
+    let (banner, hostname) = match adb_device_state(&serial).await {
+        AdbDeviceState::Device => {
+            let mut command = Command::from(client_command("adb"));
+            command
+                .args(["-s", &serial, "shell", "--", "getprop ro.product.model"])
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let model = match tokio::time::timeout(Duration::from_secs(3), command.output()).await {
+                Ok(Ok(output)) if output.status.success() => {
+                    String::from_utf8_lossy(&output.stdout).trim().to_string()
+                }
+                _ => String::new(),
+            };
+            let hostname = (!model.is_empty()
+                && model.len() <= 63
+                && model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+            .then_some(model);
+            ("ADB · Android".to_string(), hostname)
+        }
+        AdbDeviceState::Unauthorized => ("ADB · da autorizzare sul device".to_string(), None),
+        AdbDeviceState::Unavailable(_) => return None,
+    };
+    Some(DiscoveredHost {
+        endpoint,
+        banner,
+        hostname,
+    })
+}
+
 pub fn discovery_ports(extra: &str) -> Result<Vec<u16>, &'static str> {
-    let mut ports = vec![22, 2222, 22222];
+    // 5555 = ADB TCP: la scansione segnala i device Android, autorizzati o no.
+    let mut ports = vec![22, 2222, 22222, 5555];
     for token in extra.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
         if token.is_empty() {
             continue;
@@ -194,7 +252,7 @@ pub fn discovery_ports(extra: &str) -> Result<Vec<u16>, &'static str> {
 
 /// Controlla le porte SSH predefinite nella sola sottorete IPv4 /24 selezionata.
 pub async fn discover_ssh_hosts(base: Ipv4Addr) -> Vec<DiscoveredHost> {
-    discover_ssh_hosts_on_ports(base, vec![22, 2222, 22222]).await
+    discover_ssh_hosts_on_ports(base, vec![22, 2222, 22222, 5555]).await
 }
 
 pub async fn discover_ssh_hosts_on_ports(base: Ipv4Addr, ports: Vec<u16>) -> Vec<DiscoveredHost> {
@@ -219,9 +277,12 @@ async fn scan_discovery_ports(
             host: Ipv4Addr::new(a, b, c, last).to_string(),
             port,
         };
-        probe_ssh_endpoint(endpoint)
-            .await
-            .map(|host| ((last, port), host))
+        let found = if port == 5555 {
+            probe_adb_endpoint(endpoint).await
+        } else {
+            probe_ssh_endpoint(endpoint).await
+        };
+        found.map(|host| ((last, port), host))
     };
     for endpoint in endpoints.by_ref().take(PARALLEL_PROBES) {
         tasks.spawn(probe(endpoint));
@@ -676,10 +737,10 @@ fn normalizes_discovered_hostname_and_ignores_numeric_fallback() {
 }
 #[test]
 fn scan_ports_include_defaults_and_reject_invalid_entries() {
-    assert_eq!(discovery_ports("").unwrap(), [22, 2222, 22222]);
+    assert_eq!(discovery_ports("").unwrap(), [22, 2222, 22222, 5555]);
     assert_eq!(
         discovery_ports(" 2200, 22222; 2200 65535 ").unwrap(),
-        [22, 2222, 22222, 2200, 65535]
+        [22, 2222, 22222, 5555, 2200, 65535]
     );
     for invalid in ["0", "65536", "22-30", "ssh", "1 2 3 4 5 6 7 8 9"] {
         assert!(discovery_ports(invalid).is_err(), "{invalid}");

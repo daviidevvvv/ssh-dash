@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use ssh_dash_core::{
     discover_ssh_hosts_on_ports, discovery_ports, import_discovered_host, known_host_entries,
-    local_ipv4, probe_ssh_endpoint, subnet_base, DiscoveredHost, SshEndpoint,
+    local_ipv4, probe_adb_endpoint, probe_ssh_endpoint, subnet_base, DiscoveredHost, SshEndpoint,
 };
 
 use super::*;
@@ -229,7 +229,18 @@ impl SshDashApp {
         self.discovery.error = None;
         let label = endpoint.label();
         let generation = self.discovery.generation;
-        let task = runtime().spawn(probe_ssh_endpoint(endpoint));
+        let protocol = if endpoint.port() == 5555 {
+            "ADB"
+        } else {
+            "SSH"
+        };
+        let task = runtime().spawn(async move {
+            if endpoint.port() == 5555 {
+                probe_adb_endpoint(endpoint).await
+            } else {
+                probe_ssh_endpoint(endpoint).await
+            }
+        });
         cx.notify();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
@@ -241,7 +252,8 @@ impl SshDashApp {
                 match result {
                     Ok(Some(device)) => app.discovery.manual = Some(device),
                     Ok(None) => {
-                        app.discovery.error = Some(format!("Nessuna risposta SSH da {label}."))
+                        app.discovery.error =
+                            Some(format!("Nessuna risposta {protocol} da {label}."))
                     }
                     Err(error) => {
                         app.discovery.error =
@@ -255,12 +267,46 @@ impl SshDashApp {
         .detach();
     }
 
+    fn add_adb_discovered_host(&mut self, endpoint: SshEndpoint, cx: &mut Context<Self>) {
+        if self.hosts_loading || self.discovery.importing || self.discovery_configured(&endpoint) {
+            return;
+        }
+        let alias = format!(
+            "adb-{}-{}",
+            endpoint.host().replace('.', "-"),
+            endpoint.port()
+        );
+        let changed = self
+            .persisted
+            .upsert_adb_host(&alias, endpoint.host(), endpoint.port());
+        let group = self.discovery_group(&endpoint).map(str::to_owned);
+        if group.is_some() {
+            self.persisted
+                .networks
+                .assign(&alias, &[], group.as_deref());
+        }
+        if changed || group.is_some() {
+            self.persist_settings();
+        }
+        self.notice = Some(format!(
+            "Aggiunto device Android {} ({})",
+            alias,
+            endpoint.label()
+        ));
+        self.reload_hosts(cx);
+        cx.notify();
+    }
+
     fn choose_discovered_host(
         &mut self,
         endpoint: SshEndpoint,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if endpoint.port() == 5555 {
+            self.add_adb_discovered_host(endpoint, cx);
+            return;
+        }
         if self.hosts_loading || self.discovery.importing || self.discovery_configured(&endpoint) {
             return;
         }
@@ -440,6 +486,23 @@ impl SshDashApp {
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .child("Già configurato"),
+            );
+        } else if target.port() == 5555 {
+            // ADB: niente utente/chiave SSH da configurare, si salva e basta.
+            row = row.child(
+                div()
+                    .id("add-adb-discovery")
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(if working { PANEL_HOVER } else { ACCENT }))
+                    .text_color(rgb(if working { MUTED } else { BG }))
+                    .text_xs()
+                    .cursor_pointer()
+                    .child("Aggiungi ADB")
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.add_adb_discovered_host(target.clone(), cx);
+                    })),
             );
         } else {
             row = row.child(
@@ -705,7 +768,7 @@ impl SshDashApp {
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child("Porte di rete: 22, 2222, 22222"),
+                        .child("Porte di rete: 22, 2222, 22222, 5555 (ADB)"),
                 )
                 .child(div().text_xs().text_color(rgb(MUTED)).child("Porte extra"))
                 .child(
@@ -747,7 +810,7 @@ impl SshDashApp {
         if let Some(subnet) = &discovery.subnet {
             let text = if discovery.scanning {
                 format!(
-                    "Ricerca SSH in {subnet} · porte {}…",
+                    "Ricerca SSH/ADB in {subnet} · porte {}…",
                     discovery.scanned_ports
                 )
             } else {
@@ -757,7 +820,7 @@ impl SshDashApp {
                     .filter(|device| !self.discovery_configured(&device.endpoint))
                     .count();
                 format!(
-                    "{new} nuovi host SSH in {subnet} · {} in totale · porte {}",
+                    "{new} nuovi host in {subnet} · {} in totale · porte {}",
                     discovery.devices.len(),
                     discovery.scanned_ports
                 )

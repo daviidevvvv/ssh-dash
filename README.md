@@ -21,6 +21,7 @@ Dashboard desktop nativa (Rust + GPUI Fast) per gli host SSH definiti in ~/.ssh/
 - Lista host con stato colorato, riepilogo degli ultimi 60 controlli SSH per profilo (riusciti, falliti e latenza TCP min/media/max delle connessioni riuscite), MAC noto e dettaglio dell'ultimo errore. Refresh automatico ogni 20 secondi e manuale.
 - Accendi e collegati usa Wake-on-LAN e attende fino a 90 secondi che SSH risponda. La scheda da aprire è configurabile per ogni PC in Preferiti.
 - Notifiche Windows quando un host va giu o torna online, e quando disco (>=90%) o memoria (>=95%) superano la soglia (solo al primo attraversamento).
+- Host Android via ADB TCP (porta 5555): box TV/telefoni senza server SSH, controllabili con probe, terminale, metriche e browser file via `adb` (vedi sotto).
 
 ## Confronto PC
 
@@ -38,6 +39,14 @@ Da **Scopri host**, per gli indirizzi IPv4 rilevati nella sottorete corrente, il
 
 Con Rinomina puoi dare a ogni PC un nome tuo: viene mostrato ovunque, sempre affiancato dal nome originale da ~/.ssh/config. Salvato in ~/.ssh-dash/state.json insieme a MAC noti, tunnel salvati e dimensione della finestra; ~/.ssh/config non viene mai modificato. Campo vuoto = nome originale.
 
+## Host Android (ADB)
+
+I device Android senza SSH (es. TV box) si aggiungono con **Scopri host**: scansione sulla 5555, poi **Aggiungi ADB** (niente utente o chiave SSH). In alternativa si salvano in `~/.ssh-dash/state.json` nella lista `adb_hosts` (`alias`, `host`, `port`). Compaiono in lista come gli altri host: rinomina, gruppo di rete e MAC funzionano allo stesso modo, con stato dedicato (`adb auth` quando il device chiede l'autorizzazione ADB sullo schermo).
+
+Per un host ADB: probe (`adb connect` + `get-state`), terminale singolo/interattivo (`adb shell`), metriche Android (modello, Android/API, uptime, loadavg, memoria, disco `/data`) e browser file (`adb shell ls`, `pull`/`push`, anteprima testuale) funzionano. Tunnel SSH, installazione chiavi e Wake-on-LAN restano riservati agli host SSH.
+
+Serve `adb` nel PATH (Android platform-tools). Se il device mostra «da autorizzare», consenti il debug ADB sul suo schermo: SSH Dash lo rileva da solo al controllo successivo.
+
 ## Browser file SFTP
 
 Tab Browser file (Ctrl+B), tramite il client sftp di OpenSSH in modalita batch: navigazione cartelle, Anteprima testuale dei primi 64 KB, Scarica con dialog nativo, Carica file ed Elimina con conferma. Un download interrotto lascia intatto l’eventuale file di destinazione.
@@ -48,7 +57,7 @@ Dal Browser file, **Salva cartella** aggiunge il percorso corrente alla scheda P
 
 ## Scopri host
 
-**Scopri host** cerca servizi SSH sulle porte 22, 2222 e 22222 nella sottorete IPv4 locale /24 e mostra anche gli indirizzi in known_hosts. Aggiungi fino a otto **Porte extra** separate da virgole e premi **Scansiona rete locale** per controllarle sulla rete. Per un singolo dispositivo usa **Cerca indirizzo** con il suo indirizzo e la porta.
+**Scopri host** cerca servizi SSH sulle porte 22, 2222 e 22222 e device ADB sulla 5555 nella sottorete IPv4 locale /24 e mostra anche gli indirizzi in known_hosts. Aggiungi fino a otto **Porte extra** separate da virgole e premi **Scansiona rete locale** per controllarle sulla rete. Per un singolo dispositivo usa **Cerca indirizzo** con il suo indirizzo e la porta.
 
 Scegli **Configura** accanto al dispositivo, indica l’utente remoto e seleziona una chiave privata SSH dall’elenco o con **Sfoglia**. Puoi usare le impostazioni predefinite di OpenSSH. **Salva host** genera l’alias da indirizzo e porta, verifica il profilo, crea un backup del config esistente e ricarica la dashboard. La ricerca controlla il servizio SSH. La verifica della chiave host resta affidata a OpenSSH.
 

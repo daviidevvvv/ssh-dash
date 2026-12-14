@@ -26,6 +26,19 @@ pub async fn read_remote_text(
     remote_path: &str,
     max_bytes: usize,
 ) -> Result<String, String> {
+    if host.is_adb() {
+        let limit = max_bytes.clamp(1, MAX_PREVIEW);
+        let text = super::adb_shell_output(
+            host,
+            &format!("head -c {limit} {}", super::quote_adb_path(remote_path)?),
+            super::SFTP_TIMEOUT,
+        )
+        .await?;
+        if text.contains('\0') {
+            return Err("file binario: anteprima testuale non disponibile".to_string());
+        }
+        return Ok(text);
+    }
     let run = async {
         let mut ssh = Command::from(ssh_client("ssh", true));
         ssh.args(["-T", "-s", "--", &host.alias, "sftp"])

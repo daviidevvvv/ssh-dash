@@ -114,8 +114,7 @@ impl SshDashApp {
     }
 
     fn refresh_network_hosts(&mut self, cx: &mut Context<Self>) {
-        self.scan_generation += 1;
-        self.scanning = false;
+        self.cancel_scan();
         let active = self.active_network_group().map(str::to_owned);
         let groups = &self.persisted.networks;
         let reachable = |host: &SshHost| {
@@ -201,10 +200,14 @@ impl SshDashApp {
         if candidates.is_empty() {
             return false;
         }
+        if let Some(prev) = self.scan_task.take() {
+            prev.abort();
+        }
         self.scanning = true;
         cx.notify();
         let generation = self.scan_generation;
         let task = runtime().spawn(network::recover_group(candidates));
+        self.scan_task = Some(task.abort_handle());
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let group = task.await.ok().flatten();
             let _ = this.update(cx, |app, cx| {
@@ -212,6 +215,7 @@ impl SshDashApp {
                     return;
                 }
                 app.scanning = false;
+                app.scan_task = None;
                 if let Some(group) = group {
                     app.remember_current_network(&group, false);
                     app.refresh_network_hosts(cx);

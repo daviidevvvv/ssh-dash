@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::home_dir;
+use crate::config::{home_dir, SshHost};
 use crate::wol::{format_mac, parse_mac};
 
 /// Definizione salvata di un tunnel SSH (il processo non viene persistito:
@@ -162,6 +162,26 @@ fn gateway_recovers_recreated_profile_without_merging_adjacent_networks() {
     assert_eq!(groups.current("old-profile"), Some("Casa"));
 }
 
+fn default_adb_port() -> u16 {
+    5555
+}
+
+/// Un device Android salvato in SSH Dash: SSH Dash lo raggiunge via ADB TCP,
+/// non via OpenSSH. L'alias sintetico e' la chiave per rename/gruppi/MAC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbHostDef {
+    pub alias: String,
+    pub host: String,
+    #[serde(default = "default_adb_port")]
+    pub port: u16,
+}
+
+impl AdbHostDef {
+    pub fn profile(&self) -> SshHost {
+        SshHost::adb(self.alias.clone(), self.host.clone(), self.port)
+    }
+}
+
 /// Stato locale persistente dell'app: alias personalizzati, MAC noti,
 /// dimensione finestra. Salvato in ~/.ssh-dash/state.json, mai nel config SSH.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -176,6 +196,8 @@ pub struct PersistedState {
     pub host_preferences: BTreeMap<String, HostPreferences>,
     #[serde(default)]
     pub networks: NetworkGroups,
+    #[serde(default)]
+    pub adb_hosts: Vec<AdbHostDef>,
     #[serde(default)]
     pub refresh_secs: Option<u64>,
     #[serde(default)]
@@ -255,6 +277,46 @@ impl PersistedState {
             }
             None => {
                 self.aliases.remove(original);
+            }
+        }
+    }
+
+    /// Profili ADB salvati, senza duplicare alias gia' presenti nel config SSH.
+    pub fn adb_host_profiles(&self, existing: &[SshHost]) -> Vec<SshHost> {
+        self.adb_hosts
+            .iter()
+            .filter(|def| {
+                !def.alias.trim().is_empty()
+                    && !def.host.trim().is_empty()
+                    && !existing.iter().any(|host| host.has_alias(&def.alias))
+            })
+            .map(AdbHostDef::profile)
+            .collect()
+    }
+
+    /// Inserisce o aggiorna un device ADB. Restituisce true se lo stato cambia.
+    pub fn upsert_adb_host(&mut self, alias: &str, host: &str, port: u16) -> bool {
+        let def = AdbHostDef {
+            alias: alias.trim().to_string(),
+            host: host.trim().to_string(),
+            port: if port == 0 { 5555 } else { port },
+        };
+        if def.alias.is_empty() || def.host.is_empty() {
+            return false;
+        }
+        match self
+            .adb_hosts
+            .iter_mut()
+            .find(|saved| saved.alias == def.alias)
+        {
+            Some(saved) if *saved == def => false,
+            Some(saved) => {
+                *saved = def;
+                true
+            }
+            None => {
+                self.adb_hosts.push(def);
+                true
             }
         }
     }
@@ -536,6 +598,31 @@ mod tests {
             Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
         );
         assert_eq!(back.window_size, Some((1280, 800)));
+    }
+
+    #[test]
+    fn adb_hosts_roundtrip_and_skip_ssh_alias_collisions() {
+        let mut state: PersistedState = serde_json::from_str("{}").unwrap();
+        assert!(state.adb_hosts.is_empty());
+        assert!(state.upsert_adb_host("adb-192-168-1-188-5555", "192.168.1.188", 5555));
+        assert!(!state.upsert_adb_host("adb-192-168-1-188-5555", "192.168.1.188", 5555));
+        assert!(state.upsert_adb_host("adb-192-168-1-188-5555", "192.168.1.189", 0));
+        state.set_alias("adb-192-168-1-188-5555", Some("X88 Pro"));
+        let text = serde_json::to_string(&state).unwrap();
+        let back: PersistedState = serde_json::from_str(&text).unwrap();
+        let profiles = back.adb_host_profiles(&[]);
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].is_adb());
+        assert_eq!(profiles[0].adb_serial(), "192.168.1.189:5555");
+        assert_eq!(profiles[0].ssh_target(), "192.168.1.189:5555");
+        assert_eq!(back.profile_alias(&profiles[0].alias, &[]), Some("X88 Pro"));
+        // Un alias gia' presente nel config SSH non viene duplicato.
+        let clash = SshHost::adb(
+            "adb-192-168-1-188-5555".into(),
+            "192.168.1.188".into(),
+            5555,
+        );
+        assert!(back.adb_host_profiles(&[clash]).is_empty());
     }
 
     #[test]

@@ -85,6 +85,12 @@ pub fn windows_install_script(key: &str) -> String {
 }
 
 pub async fn install_public_key(host: &SshHost, public_key: &str) -> Result<(), String> {
+    if host.is_adb() {
+        return Err(
+            "Gli host Android (ADB) non hanno authorized_keys SSH: installazione chiave non applicabile"
+                .to_string(),
+        );
+    }
     let key = validate_public_key(public_key)?;
     let windows_command = powershell_encoded_command(&windows_install_script(&key));
     let windows_result = run_remote_command(host, &windows_command).await;
@@ -115,15 +121,16 @@ pub async fn install_public_key(host: &SshHost, public_key: &str) -> Result<(), 
 }
 
 async fn fingerprint_of(public_path: &std::path::Path) -> String {
-    let output = Command::from(client_command("ssh-keygen"))
+    let mut command = Command::from(client_command("ssh-keygen"));
+    command
         .arg("-lf")
         .arg(public_path)
+        .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .await;
+        .stderr(std::process::Stdio::null());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await;
     match output {
-        Ok(output) if output.status.success() => {
+        Ok(Ok(output)) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
             text.split_whitespace().nth(1).unwrap_or("-").to_string()
         }
@@ -185,7 +192,8 @@ pub async fn generate_key(name: &str) -> Result<KeyInfo, String> {
         return Err(format!("chiave {name} esiste gia in {}", dir.display()));
     }
     let comment = format!("ssh-dash-{name}");
-    let output = Command::new("ssh-keygen")
+    let mut command = Command::from(client_command("ssh-keygen"));
+    command
         .arg("-t")
         .arg("ed25519")
         .arg("-f")
@@ -194,10 +202,12 @@ pub async fn generate_key(name: &str) -> Result<KeyInfo, String> {
         .arg("")
         .arg("-C")
         .arg(&comment)
+        .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
         .await
+        .map_err(|_| "ssh-keygen: tempo scaduto".to_string())?
         .map_err(|error| format!("impossibile avviare ssh-keygen: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

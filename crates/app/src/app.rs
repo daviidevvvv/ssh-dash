@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -32,6 +33,14 @@ use discovery::DiscoveryPanel;
 use history::ProbeHistory;
 
 const TCP_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_TERM_LINES: usize = 500;
+
+fn push_term_line_capped(lines: &mut VecDeque<TermLine>, line: TermLine) {
+    lines.push_back(line);
+    while lines.len() > MAX_TERM_LINES {
+        lines.pop_front();
+    }
+}
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -49,6 +58,8 @@ fn status_color(status: HostStatus) -> Rgba {
         HostStatus::Online => rgb(ACCENT),
         HostStatus::AuthFailed => rgb(AMBER),
         HostStatus::SshUnreachable => rgb(AMBER),
+        HostStatus::AdbUnreachable => rgb(AMBER),
+        HostStatus::AdbUnauthorized => rgb(AMBER),
         HostStatus::Offline => rgb(RED),
         HostStatus::Unknown => rgb(GRAY),
     }
@@ -212,6 +223,7 @@ pub struct SshDashApp {
     scanning: bool,
     scan_generation: u64,
     scan_cycle: u64,
+    scan_task: Option<tokio::task::AbortHandle>,
     logo: Arc<Image>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     update: crate::updater::Status,
@@ -236,7 +248,7 @@ pub struct SshDashApp {
     rename_open: bool,
     pending_rename: bool,
     term_input: Entity<InputState>,
-    term_lines: Vec<TermLine>,
+    term_lines: VecDeque<TermLine>,
     term_busy: bool,
     term_generation: u64,
     term_session: Option<TermSession>,
@@ -322,6 +334,10 @@ impl SshDashApp {
         })
         .detach();
         let on_quit = cx.on_app_quit(|app, _| {
+            app.cancel_scan();
+            if let Some(mut session) = app.term_session.take() {
+                let _ = session.child.start_kill();
+            }
             for tunnel in &mut app.tunnels {
                 tunnel.child.take();
             }
@@ -390,6 +406,7 @@ impl SshDashApp {
             update: crate::updater::initial_status(),
             scan_generation: 0,
             scan_cycle: 0,
+            scan_task: None,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../../../assets/logo.png").to_vec(),
@@ -415,7 +432,7 @@ impl SshDashApp {
             rename_open: false,
             pending_rename: false,
             term_input,
-            term_lines: Vec::new(),
+            term_lines: VecDeque::new(),
             term_busy: false,
             term_generation: 0,
             term_session: None,
@@ -467,6 +484,18 @@ impl SshDashApp {
         app
     }
 
+    pub(super) fn cancel_scan(&mut self) {
+        self.scan_generation += 1;
+        self.scanning = false;
+        if let Some(task) = self.scan_task.take() {
+            task.abort();
+        }
+    }
+
+    fn push_term_line(&mut self, line: TermLine) {
+        push_term_line_capped(&mut self.term_lines, line);
+    }
+
     fn start_scan(&mut self, cx: &mut Context<Self>) {
         if !self.network.checked || self.hosts_loading || self.scanning {
             return;
@@ -487,6 +516,9 @@ impl SshDashApp {
         if hosts.is_empty() {
             return;
         }
+        if let Some(prev) = self.scan_task.take() {
+            prev.abort();
+        }
         self.scanning = true;
         self.scan_cycle += 1;
         let cycle = self.scan_cycle;
@@ -495,20 +527,19 @@ impl SshDashApp {
         let generation = self.scan_generation;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(usize, ProbeResult)>();
 
-        runtime().spawn(async move {
-            let mut tasks = Vec::with_capacity(hosts.len());
+        let handle = runtime().spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
             for (index, host) in hosts {
                 let sender = sender.clone();
-                tasks.push(tokio::spawn(async move {
+                tasks.spawn(async move {
                     let result = probe_host(&host, TCP_TIMEOUT).await;
                     let _ = sender.send((index, result));
-                }));
+                });
             }
             drop(sender);
-            for task in tasks {
-                let _ = task.await;
-            }
+            while tasks.join_next().await.is_some() {}
         });
+        self.scan_task = Some(handle.abort_handle());
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             while let Some((index, result)) = receiver.recv().await {
@@ -557,6 +588,7 @@ impl SshDashApp {
                     return;
                 }
                 app.scanning = false;
+                app.scan_task = None;
                 app.last_refresh = Some(Instant::now());
                 if !app.auto_selected {
                     app.auto_selected = true;
@@ -607,7 +639,11 @@ impl SshDashApp {
     }
 
     fn wake_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(host) = self.selected_connection().filter(SshHost::is_direct) else {
+        // Wake-on-LAN/coppia SSH non si applica ai device ADB.
+        let Some(host) = self
+            .selected_connection()
+            .filter(|host| host.is_direct() && !host.is_adb())
+        else {
             return;
         };
         if self.wake_task.is_some() {
@@ -1379,7 +1415,7 @@ impl SshDashApp {
         }
         show_toast(
             format!("SSH Dash: {} di nuovo online", self.host_display(original)),
-            format!("{original} risponde di nuovo su SSH."),
+            format!("{original} risponde di nuovo."),
         );
     }
 
@@ -1527,11 +1563,12 @@ impl SshDashApp {
         self.term_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         if let Some(session) = &self.term_session {
-            self.term_lines.push(TermLine {
+            let tx = session.stdin_tx.clone();
+            self.push_term_line(TermLine {
                 kind: TermKind::Command,
                 text: command.clone(),
             });
-            let _ = session.stdin_tx.send(command);
+            let _ = tx.send(command);
             cx.notify();
             return;
         }
@@ -1551,7 +1588,7 @@ impl SshDashApp {
         self.term_generation += 1;
         let generation = self.term_generation;
         self.term_busy = true;
-        self.term_lines.push(TermLine {
+        self.push_term_line(TermLine {
             kind: TermKind::Command,
             text: command.clone(),
         });
@@ -1576,20 +1613,20 @@ impl SshDashApp {
                     match result {
                         Ok(output) => {
                             if output.text.trim().is_empty() {
-                                app.term_lines.push(TermLine {
+                                app.push_term_line(TermLine {
                                     kind: TermKind::Output,
                                     text: "(nessuna uscita)".to_string(),
                                 });
                             } else {
                                 for line in output.text.lines() {
-                                    app.term_lines.push(TermLine {
+                                    app.push_term_line(TermLine {
                                         kind: TermKind::Output,
                                         text: line.to_string(),
                                     });
                                 }
                             }
                             if !output.success {
-                                app.term_lines.push(TermLine {
+                                app.push_term_line(TermLine {
                                     kind: TermKind::Error,
                                     text: "comando terminato con codice di uscita diverso da 0"
                                         .to_string(),
@@ -1597,7 +1634,7 @@ impl SshDashApp {
                             }
                         }
                         Err(error) => {
-                            app.term_lines.push(TermLine {
+                            app.push_term_line(TermLine {
                                 kind: TermKind::Error,
                                 text: error,
                             });
@@ -1991,6 +2028,14 @@ impl SshDashApp {
         let Some(host) = self.selected_connection() else {
             return;
         };
+        if host.is_adb() {
+            self.notice = Some(
+                "I tunnel sono della scheda Tunnel SSH: questo host e' Android (ADB), senza SSH."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let local_port: u16 = self
             .tun_local_input
             .read(cx)
@@ -2309,7 +2354,7 @@ impl SshDashApp {
         let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {
-                self.term_lines.push(TermLine {
+                self.push_term_line(TermLine {
                     kind: TermKind::Error,
                     text: format!("avvio sessione fallito: {error}"),
                 });
@@ -2320,7 +2365,7 @@ impl SshDashApp {
         let (Some(mut stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
-            self.term_lines.push(TermLine {
+            self.push_term_line(TermLine {
                 kind: TermKind::Error,
                 text: "sessione: stdin/stdout non disponibili".to_string(),
             });
@@ -2341,7 +2386,7 @@ impl SshDashApp {
                 let _ = stdin.flush().await;
             }
         });
-        let (tx_ev, mut rx_ev) = tokio::sync::mpsc::unbounded_channel::<TermEvent>();
+        let (tx_ev, mut rx_ev) = tokio::sync::mpsc::channel::<TermEvent>(512);
         let tx_err = tx_ev.clone();
         runtime().spawn(async move {
             let mut lines = tokio::io::BufReader::new(stderr).lines();
@@ -2349,7 +2394,11 @@ impl SshDashApp {
                 if line.contains("Pseudo-terminal will not be allocated") {
                     continue;
                 }
-                if tx_err.send(TermEvent::Line(TermKind::Error, line)).is_err() {
+                if tx_err
+                    .send(TermEvent::Line(TermKind::Error, line))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -2369,6 +2418,7 @@ impl SshDashApp {
                             let clean = line.trim_end_matches(['\n', '\r']).to_string();
                             if tx_ev
                                 .send(TermEvent::Line(TermKind::Output, clean))
+                                .await
                                 .is_err()
                             {
                                 break 'read_loop;
@@ -2376,26 +2426,31 @@ impl SshDashApp {
                         }
                     }
                     Err(_) => {
-                        if !pending.is_empty() {
-                            let _ = tx_ev.send(TermEvent::Line(
-                                TermKind::Output,
-                                std::mem::take(&mut pending),
-                            ));
+                        if !pending.is_empty()
+                            && tx_ev
+                                .send(TermEvent::Line(
+                                    TermKind::Output,
+                                    std::mem::take(&mut pending),
+                                ))
+                                .await
+                                .is_err()
+                        {
+                            break 'read_loop;
                         }
                     }
                 }
             }
             if !pending.is_empty() {
-                let _ = tx_ev.send(TermEvent::Line(TermKind::Output, pending));
+                let _ = tx_ev.send(TermEvent::Line(TermKind::Output, pending)).await;
             }
-            let _ = tx_ev.send(TermEvent::Exited);
+            let _ = tx_ev.send(TermEvent::Exited).await;
         });
 
         self.term_session = Some(TermSession {
             child,
             stdin_tx: tx_cmd,
         });
-        self.term_lines.push(TermLine {
+        self.push_term_line(TermLine {
             kind: TermKind::Command,
             text: format!(
                 "[sessione interattiva avviata su {}]",
@@ -2412,11 +2467,11 @@ impl SshDashApp {
                     }
                     match event {
                         TermEvent::Line(kind, text) => {
-                            app.term_lines.push(TermLine { kind, text });
+                            app.push_term_line(TermLine { kind, text });
                         }
                         TermEvent::Exited => {
                             app.term_session = None;
-                            app.term_lines.push(TermLine {
+                            app.push_term_line(TermLine {
                                 kind: TermKind::Error,
                                 text: "(sessione terminata)".to_string(),
                             });
@@ -2436,7 +2491,7 @@ impl SshDashApp {
         self.term_session_generation += 1;
         if let Some(mut session) = self.term_session.take() {
             let _ = session.child.start_kill();
-            self.term_lines.push(TermLine {
+            self.push_term_line(TermLine {
                 kind: TermKind::Error,
                 text: "(sessione terminata dall'utente)".to_string(),
             });
@@ -2550,6 +2605,14 @@ impl SshDashApp {
         ) else {
             return;
         };
+        if host.is_adb() {
+            self.keys_error = Some(
+                "Gli host Android (ADB) non hanno authorized_keys SSH: chiave non installabile."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         self.keys_generation += 1;
         let generation = self.keys_generation;
         self.keys_loading = true;
@@ -2849,7 +2912,10 @@ impl SshDashApp {
             entry.remote_port,
         );
         if !self.hosts.iter().any(|host| {
-            host.config_error.is_none() && host.has_alias(&alias) && self.host_in_scope(host)
+            host.config_error.is_none()
+                && !host.is_adb()
+                && host.has_alias(&alias)
+                && self.host_in_scope(host)
         }) {
             self.notice = Some(format!(
                 "Host tunnel {alias} non disponibile sulla rete corrente"
@@ -2931,7 +2997,7 @@ impl SshDashApp {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Controlli SSH"),
+                    .child("Controlli host"),
             );
 
         let Some(summary) = history.summary() else {
@@ -3060,10 +3126,10 @@ impl SshDashApp {
     }
 
     fn toast_allowed(&mut self, key: &str) -> bool {
-        if let Some(at) = self.toast_cooldown.get(key) {
-            if at.elapsed() < Duration::from_secs(120) {
-                return false;
-            }
+        let ttl = Duration::from_secs(120);
+        self.toast_cooldown.retain(|_, at| at.elapsed() < ttl);
+        if self.toast_cooldown.contains_key(key) {
+            return false;
         }
         self.toast_cooldown.insert(key.to_string(), Instant::now());
         true
@@ -3172,7 +3238,10 @@ impl SshDashApp {
         .detach();
     }
 
-    fn apply_hosts(&mut self, new_hosts: Vec<SshHost>, cx: &mut Context<Self>) {
+    fn apply_hosts(&mut self, mut new_hosts: Vec<SshHost>, cx: &mut Context<Self>) {
+        // Gli host Android salvati in state.json (ADB TCP) si aggiungono ai
+        // profili SSH letti da ~/.ssh/config, senza duplicare alias esistenti.
+        new_hosts.extend(self.persisted.adb_host_profiles(&new_hosts));
         let old_selected = self.hosts.get(self.selected);
         let selection = old_selected.and_then(|previous| {
             new_hosts
@@ -3199,7 +3268,9 @@ impl SshDashApp {
             .map(|host| {
                 self.hosts
                     .iter()
-                    .position(|previous| previous.same_profile(host))
+                    .position(|previous| {
+                        previous.same_profile(host) || previous.alias == host.alias
+                    })
                     .and_then(|position| old_states[position].take())
                     .unwrap_or_else(HostState::waiting)
             })
@@ -3209,8 +3280,7 @@ impl SshDashApp {
         if reset_selection {
             self.select_host(index);
         }
-        self.scan_generation += 1;
-        self.scanning = false;
+        self.cancel_scan();
         self.refresh_known_imports();
         self.start_scan(cx);
         cx.notify();
@@ -3393,7 +3463,7 @@ impl SshDashApp {
     fn action_button(
         &self,
         id: impl Into<ElementId>,
-        label: &'static str,
+        label: impl Into<SharedString>,
         enabled: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -3421,13 +3491,13 @@ impl SshDashApp {
                     action(app, cx);
                 }
             }))
-            .child(label)
+            .child(label.into())
     }
 
     fn primary_action_button(
         &self,
         id: impl Into<ElementId>,
-        label: &'static str,
+        label: impl Into<SharedString>,
         enabled: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -3633,21 +3703,28 @@ impl SshDashApp {
             .rounded_lg()
             .bg(rgb(PANEL))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(BORDER));
+        if host.is_adb() {
+            connection = connection
+                .child(self.info_row("Tipo", "Android via ADB TCP (niente SSH)".to_string()));
+        }
+        connection = connection
             .child(self.info_row(
                 "Utente",
                 host.user.clone().unwrap_or_else(|| "(default)".to_string()),
             ))
             .child(self.info_row("Porta", host.port.to_string()))
-            .child(
-                self.info_row(
-                    "Chiave",
+            .child(self.info_row(
+                "Chiave",
+                if host.is_adb() {
+                    "(non applicabile: ADB)".to_string()
+                } else {
                     host.identity_file
                         .as_ref()
                         .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "(default)".to_string()),
-                ),
-            )
+                        .unwrap_or_else(|| "(default)".to_string())
+                },
+            ))
             .child(self.info_row("Endpoint", host.endpoint()))
             .child(
                 self.info_row(
@@ -3860,7 +3937,7 @@ impl SshDashApp {
                         .child(self.primary_action_button(
                             "wake",
                             "Accendi e collegati",
-                            host.is_direct() && self.wake_task.is_none(),
+                            host.is_direct() && !host.is_adb() && self.wake_task.is_none(),
                             |app, cx| app.wake_selected(cx),
                             cx,
                         ))
@@ -3919,7 +3996,13 @@ impl SshDashApp {
                         .child(self.action_button(
                             "toggle-ssh-details",
                             if self.ssh_details_open {
-                                "Nascondi dettagli SSH"
+                                if host.is_adb() {
+                                    "Nascondi dettagli ADB"
+                                } else {
+                                    "Nascondi dettagli SSH"
+                                }
+                            } else if host.is_adb() {
+                                "Dettagli ADB"
                             } else {
                                 "Dettagli SSH"
                             },
@@ -4061,10 +4144,6 @@ impl Render for SshDashApp {
             cx.defer_in(window, |app, window, cx| app.start_rename(window, cx));
         }
         self.maybe_save_window(window);
-        if self.term_lines.len() > 500 {
-            let excess = self.term_lines.len() - 500;
-            self.term_lines.drain(..excess);
-        }
         let header = self.header(cx);
         #[cfg(all(windows, target_arch = "x86_64"))]
         let update_status = self.update_status();
@@ -4106,5 +4185,31 @@ impl Render for SshDashApp {
                     .children(sidebar)
                     .child(details),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{push_term_line_capped, TermKind, TermLine, MAX_TERM_LINES};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn term_lines_ring_buffer_caps_and_evicts_oldest() {
+        let mut lines = VecDeque::new();
+        for idx in 0..(MAX_TERM_LINES + 25) {
+            push_term_line_capped(
+                &mut lines,
+                TermLine {
+                    kind: TermKind::Output,
+                    text: format!("line-{idx}"),
+                },
+            );
+        }
+        assert_eq!(lines.len(), MAX_TERM_LINES);
+        assert_eq!(lines.front().unwrap().text, "line-25");
+        assert_eq!(
+            lines.back().unwrap().text,
+            format!("line-{}", MAX_TERM_LINES + 24)
+        );
     }
 }

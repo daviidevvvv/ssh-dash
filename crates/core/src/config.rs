@@ -4,7 +4,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+/// Come si raggiunge un host: OpenSSH su un alias, oppure ADB TCP (porta 5555)
+/// per i box/telefoni Android, dove non esiste un server SSH.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HostTransport {
+    #[default]
+    Ssh,
+    Adb,
+}
+
 /// Un profilo SSH effettivo e gli alias equivalenti nell'ordine del config.
+/// Per gli host ADB l'alias e' sintetico (`adb-<ip>-5555`), non esiste in
+/// ~/.ssh/config: il profilo nasce solo da PersistedState::adb_hosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshHost {
     pub alias: String,
@@ -12,6 +23,7 @@ pub struct SshHost {
     pub user: Option<String>,
     pub port: u16,
     pub identity_file: Option<PathBuf>,
+    pub transport: HostTransport,
     alternate_aliases: Vec<String>,
     options: Option<String>,
     proxied: bool,
@@ -21,9 +33,38 @@ pub struct SshHost {
 
 impl SshHost {
     pub fn ssh_target(&self) -> String {
+        if self.is_adb() {
+            return self.adb_serial();
+        }
         match &self.user {
             Some(user) => format!("{user}@{}", self.host_name),
             None => self.host_name.clone(),
+        }
+    }
+
+    pub fn is_adb(&self) -> bool {
+        self.transport == HostTransport::Adb
+    }
+
+    /// Serial ADB TCP, es. `192.168.1.188:5555`.
+    pub fn adb_serial(&self) -> String {
+        endpoint_label(&self.host_name, self.port)
+    }
+
+    /// Profilo sintetico per un device Android raggiungibile via ADB TCP.
+    pub fn adb(alias: String, host_name: String, port: u16) -> Self {
+        Self {
+            host_name,
+            alias,
+            user: Some("shell".to_string()),
+            port: if port == 0 { 5555 } else { port },
+            identity_file: None,
+            transport: HostTransport::Adb,
+            alternate_aliases: Vec::new(),
+            options: None,
+            proxied: false,
+            identities_only: false,
+            config_error: None,
         }
     }
 
@@ -44,10 +85,14 @@ impl SshHost {
     }
 
     pub fn is_direct(&self) -> bool {
-        self.config_error.is_none() && !self.proxied
+        // Un host ADB e' diretto per definizione: endpoint IP, niente proxy.
+        self.config_error.is_none() && (self.is_adb() || !self.proxied)
     }
 
     pub fn same_profile(&self, other: &Self) -> bool {
+        if self.is_adb() || other.is_adb() {
+            return false;
+        }
         match (&self.options, &other.options) {
             (Some(left), Some(right)) if left == right => {
                 self.alias == other.alias || !(left.contains("%n") || left.contains("%k"))
@@ -63,6 +108,7 @@ impl SshHost {
             user: None,
             port: 22,
             identity_file: None,
+            transport: HostTransport::Ssh,
             alternate_aliases: Vec::new(),
             options: None,
             proxied: false,
@@ -250,6 +296,7 @@ fn parse_profile(alias: &str, output: &str) -> Result<SshHost, String> {
         user: Some(user),
         port,
         identity_file,
+        transport: HostTransport::Ssh,
         alternate_aliases: Vec::new(),
         options: Some(options),
         proxied,
@@ -327,5 +374,32 @@ mod tests {
         assert!(!groups[4].is_direct());
         assert!(groups[8].config_error.is_some());
         assert_eq!(endpoint_label("2001:db8::1", 2222), "[2001:db8::1]:2222");
+    }
+
+    #[test]
+    fn no_raw_command_new_outside_client_command() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                if path.file_name().and_then(|n| n.to_str()) == Some("config.rs") {
+                    continue;
+                }
+                let content = std::fs::read_to_string(&path).expect("read rust source");
+                assert!(
+                    !content.contains("Command::new("),
+                    "{} contains raw Command::new( instead of client_command/ssh_client",
+                    path.display()
+                );
+            }
+        }
     }
 }
