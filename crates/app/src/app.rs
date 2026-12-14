@@ -10,11 +10,11 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ssh_dash_core::{
-    delete_remote, download_file, fetch_metrics, format_mac, generate_key, install_public_key,
-    join_remote, list_remote_dir, load_local_keys, load_ssh_config, parent_remote, probe_host,
-    read_remote_text, run_remote_command, ssh_shell_command, upload_file, Favorite, HostStatus,
-    KeyInfo, PersistedState, ProbeResult, RemoteEntry, RemoteListing, RemoteMetrics, SshHost,
-    StateStore, TunnelDef, WakeDestination,
+    delete_remote, download_file, fetch_metrics, format_mac, generate_key, infer_device_kind,
+    install_public_key, join_remote, list_remote_dir, load_local_keys, load_ssh_config,
+    parent_remote, probe_host, read_remote_text, run_remote_command, ssh_shell_command,
+    upload_file, DeviceKind, Favorite, HostStatus, KeyInfo, PersistedState, ProbeResult,
+    RemoteEntry, RemoteListing, RemoteMetrics, SshHost, StateStore, TunnelDef, WakeDestination,
 };
 
 use crate::brand::*;
@@ -3589,6 +3589,50 @@ impl SshDashApp {
             )
     }
 
+    pub(super) fn host_device_kind(&self, host: &SshHost) -> DeviceKind {
+        let saved = self
+            .persisted
+            .profile_device_kind(&host.alias, host.alternate_aliases());
+        infer_device_kind(host, &self.host_display(&host.alias), saved)
+    }
+
+    pub(super) fn device_status_icon(
+        kind: DeviceKind,
+        status: HostStatus,
+        surface_bg: u32,
+    ) -> impl IntoElement {
+        div()
+            .relative()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_md()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(
+                svg()
+                    .path(kind.icon_path())
+                    .size(px(16.0))
+                    .text_color(rgb(if status.is_online() { TEXT } else { MUTED })),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-2.0))
+                    .right(px(-2.0))
+                    .w(px(9.0))
+                    .h(px(9.0))
+                    .rounded_full()
+                    .bg(status_color(status))
+                    .border_2()
+                    .border_color(rgb(surface_bg)),
+            )
+    }
+
     fn host_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let host = &self.hosts[index];
         let state = &self.states[index];
@@ -3623,13 +3667,11 @@ impl SshDashApp {
                 app.select_host(index);
                 cx.notify();
             }))
-            .child(
-                div()
-                    .w(px(8.0))
-                    .h(px(8.0))
-                    .rounded_full()
-                    .bg(status_color(status)),
-            )
+            .child(Self::device_status_icon(
+                self.host_device_kind(host),
+                status,
+                if selected { PANEL_SELECTED } else { PANEL },
+            ))
             .child(
                 div()
                     .flex()
@@ -3741,7 +3783,80 @@ impl SshDashApp {
                 .child(self.info_row("Altri alias SSH", host.alternate_aliases().join(", ")));
         }
 
+        connection = connection.child(self.device_kind_selector(host, cx));
+
         connection.child(self.rename_button(cx))
+    }
+
+    fn device_kind_selector(&self, host: &SshHost, cx: &mut Context<Self>) -> impl IntoElement {
+        let saved = self
+            .persisted
+            .profile_device_kind(&host.alias, host.alternate_aliases());
+        let detected = self.host_device_kind(host);
+        let alias = host.alias.clone();
+        let alternates = host.alternate_aliases().to_vec();
+
+        let chip = |id: SharedString,
+                    label: String,
+                    active: bool,
+                    choice: Option<DeviceKind>,
+                    alias: String,
+                    alternates: Vec<String>| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .border_1()
+                .text_xs()
+                .bg(if active { rgba(ACCENT_TINT) } else { rgb(BG) })
+                .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
+                .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
+                .on_click(cx.listener(move |app, _event, _window, cx| {
+                    if app.persisted.set_device_kind(&alias, &alternates, choice) {
+                        app.persist_settings();
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("Dispositivo ({})", detected.label())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(chip(
+                        "dev-kind-auto".into(),
+                        "Auto".to_string(),
+                        saved.is_none(),
+                        None,
+                        alias.clone(),
+                        alternates.clone(),
+                    ))
+                    .children(DeviceKind::ALL.iter().map(|&kind| {
+                        chip(
+                            format!("dev-kind-{}", kind.label()).into(),
+                            kind.label().to_string(),
+                            saved == Some(kind),
+                            Some(kind),
+                            alias.clone(),
+                            alternates.clone(),
+                        )
+                    })),
+            )
     }
 
     fn tab_navigation(&self, cx: &mut Context<Self>) -> impl IntoElement {

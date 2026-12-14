@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{home_dir, SshHost};
+use crate::device::DeviceKind;
 use crate::wol::{format_mac, parse_mac};
 
 /// Definizione salvata di un tunnel SSH (il processo non viene persistito:
@@ -191,6 +192,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub macs: BTreeMap<String, String>,
     #[serde(default)]
+    pub device_kinds: BTreeMap<String, DeviceKind>,
+    #[serde(default)]
     pub tunnels: Vec<TunnelDef>,
     #[serde(default)]
     pub host_preferences: BTreeMap<String, HostPreferences>,
@@ -267,6 +270,43 @@ impl PersistedState {
     pub fn profile_mac(&self, original: &str, alternates: &[String]) -> Option<[u8; 6]> {
         self.mac_for(original)
             .or_else(|| alternates.iter().find_map(|alias| self.mac_for(alias)))
+    }
+
+    pub fn profile_device_kind(&self, original: &str, alternates: &[String]) -> Option<DeviceKind> {
+        self.device_kinds.get(original).copied().or_else(|| {
+            alternates
+                .iter()
+                .find_map(|alias| self.device_kinds.get(alias).copied())
+        })
+    }
+
+    pub fn set_device_kind(
+        &mut self,
+        original: &str,
+        alternates: &[String],
+        kind: Option<DeviceKind>,
+    ) -> bool {
+        let before = self.device_kinds.get(original).copied();
+        let mut changed = false;
+        for alias in alternates {
+            if self.device_kinds.remove(alias).is_some() {
+                changed = true;
+            }
+        }
+        match kind {
+            Some(kind) => {
+                if before != Some(kind) {
+                    self.device_kinds.insert(original.to_string(), kind);
+                    changed = true;
+                }
+            }
+            None => {
+                if self.device_kinds.remove(original).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Imposta o rimuove (None/vuoto) l'alias personalizzato di un host.
@@ -667,7 +707,14 @@ mod tests {
     fn tolerates_missing_and_unknown_fields() {
         let state: PersistedState = serde_json::from_str("{}").unwrap();
         assert_eq!(state.display_alias("x"), "x");
-        let state: PersistedState = serde_json::from_str("{\"aliases\":{\"x\":\"Y\"}}").unwrap();
+        assert_eq!(state.profile_device_kind("x", &[]), None);
+        let mut state: PersistedState =
+            serde_json::from_str("{\"aliases\":{\"x\":\"Y\"}}").unwrap();
         assert_eq!(state.display_alias("x"), "Y");
+        assert!(state.set_device_kind("x", &[], Some(DeviceKind::Tv)));
+        let text = serde_json::to_string(&state).unwrap();
+        let mut back: PersistedState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.profile_device_kind("x", &[]), Some(DeviceKind::Tv));
+        assert!(!back.set_device_kind("x", &[], Some(DeviceKind::Tv)));
     }
 }

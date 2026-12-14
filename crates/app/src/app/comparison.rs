@@ -134,13 +134,11 @@ impl SshDashApp {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .size(px(7.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(status_color(state.result.status)),
-                            )
+                            .child(Self::device_status_icon(
+                                self.host_device_kind(host),
+                                state.result.status,
+                                PANEL,
+                            ))
                             .child(
                                 div()
                                     .text_sm()

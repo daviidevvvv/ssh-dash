@@ -262,7 +262,7 @@ pub(crate) async fn resolve_profile(alias: &str, config: Option<&Path>) -> Resul
     parse_profile(alias, &String::from_utf8_lossy(&output.stdout))
 }
 
-fn parse_profile(alias: &str, output: &str) -> Result<SshHost, String> {
+pub(crate) fn parse_profile(alias: &str, output: &str) -> Result<SshHost, String> {
     let mut host_name = None;
     let mut user = None;
     let mut port = None;
@@ -305,7 +305,7 @@ fn parse_profile(alias: &str, output: &str) -> Result<SshHost, String> {
     })
 }
 
-fn group_profiles(profiles: Vec<SshHost>) -> Vec<SshHost> {
+pub(crate) fn group_profiles(profiles: Vec<SshHost>) -> Vec<SshHost> {
     let mut groups: Vec<SshHost> = Vec::new();
     for profile in profiles {
         if let Some(group) = groups.iter_mut().find(|group| group.same_profile(&profile)) {
